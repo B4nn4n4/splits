@@ -1,0 +1,10 @@
+pub mod ble;
+pub mod icon;
+pub mod notify;
+pub mod protocol;
+pub mod tray;
+pub mod usb;
+
+pub const BUS_NAME: &str = "dev.b4nn4n4.Splits";
+pub const OBJ_PATH: &str = "/dev/b4nn4n4/Splits";
+pub const IFACE_NAME: &str = "dev.b4nn4n4.Splits1";
