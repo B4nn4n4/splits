@@ -17,6 +17,10 @@ let
     "--filter"
     cfg.nameFilter
   ]
+  ++ lib.optionals (cfg.iconColor != null) [
+    "--icon-color"
+    cfg.iconColor
+  ]
   ++ lib.optional (!cfg.enableTray) "--no-tray"
   ++ lib.optional cfg.showDisconnected "--show-disconnected"
   ++ lib.optional (!cfg.notifications) "--no-notifications";
@@ -53,6 +57,17 @@ in
       type = lib.types.bool;
       default = true;
       description = "Publish a StatusNotifierItem tray icon and DBusMenu (works with Waybar tray).";
+    };
+
+    iconColor = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "#[0-9a-fA-F]{6}");
+      default = null;
+      example = "#c0caf5";
+      description = ''
+        Normal tray icon color as `#rrggbb`. Offline halves use the same color, dimmed.
+        Charging, low-battery, and locked-charger colors and the popover are unaffected.
+        `null` keeps the built-in colors.
+      '';
     };
 
     showDisconnected = lib.mkOption {

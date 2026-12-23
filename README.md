@@ -27,6 +27,16 @@ Linux companion daemon (`splitsd`), Wayland layer-shell popover (`splits-ui`), S
 - Home Manager module (`splitsd` user service + CLI + popover):
   `splits.homeManagerModules.default` → `services.splits.enable = true;`
 
+### Tray icon color
+
+Set `iconColor` to match the tray icon to other bar icons:
+
+```nix
+services.splits.iconColor = "#c0caf5"; # null (default) keeps the built-in near-white
+```
+
+It accepts `null` or a `#rrggbb` string and maps to `splitsd --icon-color '#rrggbb'` (or `SPLITS_ICON_COLOR`). Offline halves use the same color, dimmed. Charging (green/turquoise), low (red), and locked-charger (amber) colors stay fixed, and the popover keeps its own colors.
+
 ## Development
 
 ```sh
