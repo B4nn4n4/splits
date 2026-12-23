@@ -10,6 +10,7 @@ use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream, interface};
 
 use splits::ble::{BLUEZ_BUS, BluezBackend};
+use splits::icon::IconPalette;
 use splits::notify::NotificationTracker;
 use splits::protocol::{KeyboardState, merge_keyboard_states};
 use splits::tray::{
@@ -35,6 +36,10 @@ struct Args {
 
     #[arg(long, env = "SPLITS_FILTER", default_value = "")]
     filter: String,
+
+    /// Normal tray icon color as #rrggbb; offline halves use it dimmed (status colors are unaffected)
+    #[arg(long, env = "SPLITS_ICON_COLOR", value_name = "#rrggbb")]
+    icon_color: Option<IconPalette>,
 
     #[arg(long)]
     no_tray: bool,
@@ -362,6 +367,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tray_tx.clone(),
                     show_disconnected,
                     pulse_on.clone(),
+                    args.icon_color.unwrap_or_default(),
                 ),
             )
             .await?;

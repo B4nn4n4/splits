@@ -6,7 +6,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
-use crate::icon::{ICON_SIZE, render_tray_icon};
+use crate::icon::{ICON_SIZE, IconPalette, render_tray_icon};
 use crate::protocol::KeyboardState;
 
 pub const SNI_PATH: &str = "/StatusNotifierItem";
@@ -228,6 +228,7 @@ pub struct StatusNotifierItem {
     tx: mpsc::UnboundedSender<TrayCommand>,
     show_disconnected: bool,
     pulse_on: Arc<std::sync::atomic::AtomicBool>,
+    palette: IconPalette,
 }
 
 impl StatusNotifierItem {
@@ -236,12 +237,14 @@ impl StatusNotifierItem {
         tx: mpsc::UnboundedSender<TrayCommand>,
         show_disconnected: bool,
         pulse_on: Arc<std::sync::atomic::AtomicBool>,
+        palette: IconPalette,
     ) -> Self {
         Self {
             state,
             tx,
             show_disconnected,
             pulse_on,
+            palette,
         }
     }
 }
@@ -291,7 +294,7 @@ impl StatusNotifierItem {
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
         let st = self.state.read().unwrap().clone();
         let pulse = self.pulse_on.load(std::sync::atomic::Ordering::Relaxed);
-        let (w, h, data) = render_tray_icon(&st, ICON_SIZE, pulse);
+        let (w, h, data) = render_tray_icon(&st, ICON_SIZE, pulse, &self.palette);
         vec![(w, h, data)]
     }
 

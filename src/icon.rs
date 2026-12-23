@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use crate::protocol::KeyboardState;
 
 pub const ICON_SIZE: i32 = 32;
@@ -12,12 +14,49 @@ const COLOR_TURQUOISE_DIM: [u8; 4] = [105, 45, 212, 191];
 const COLOR_RED: [u8; 4] = [255, 240, 96, 96];
 const COLOR_AMBER: [u8; 4] = [255, 245, 185, 76];
 
+/// Colors for the states that carry no warning or charging meaning.
+/// Status colors (green, turquoise, red, amber) are fixed and not part of the palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IconPalette {
+    normal: [u8; 4],
+    offline: [u8; 4],
+}
+
+impl Default for IconPalette {
+    fn default() -> Self {
+        Self {
+            normal: COLOR_FG,
+            offline: COLOR_DIM,
+        }
+    }
+}
+
+/// Parse `#rrggbb` as the normal color. Offline halves use the same color at the
+/// default offline opacity.
+impl FromStr for IconPalette {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let hex = s
+            .strip_prefix('#')
+            .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "expected a color in #rrggbb format, e.g. #c0caf5".to_string())?;
+        let rgb = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Ok(Self {
+            normal: [255, r, g, b],
+            offline: [COLOR_DIM[0], r, g, b],
+        })
+    }
+}
+
 fn half_color(
     level: Option<u8>,
     charging: Option<bool>,
     power_source: Option<&str>,
     low_threshold: u8,
     pulse_on: bool,
+    normal: [u8; 4],
 ) -> [u8; 4] {
     if charging == Some(true) {
         if power_source == Some("Qi") {
@@ -30,7 +69,7 @@ fn half_color(
     } else if level.is_some_and(|l| l <= low_threshold) {
         COLOR_RED
     } else {
-        COLOR_FG
+        normal
     }
 }
 
@@ -146,13 +185,18 @@ fn blend_pixel(buf: &mut [u8], idx: usize, color: [u8; 4], coverage: f32) {
 
 /// Render an anti-aliased (4x4 supersampled) split-ergo keyboard icon in ARGB32.
 /// Battery state is encoded purely via each half's color (no vertical bars):
-/// normal = white, USB charging = flashing green, Qi charging = flashing turquoise,
+/// normal = palette color (default white), USB charging = flashing green, Qi charging = flashing turquoise,
 /// low = red, charger locked = amber, offline = dim.
-pub fn render_tray_icon(state: &KeyboardState, size: i32, pulse_on: bool) -> (i32, i32, Vec<u8>) {
+pub fn render_tray_icon(
+    state: &KeyboardState,
+    size: i32,
+    pulse_on: bool,
+    palette: &IconPalette,
+) -> (i32, i32, Vec<u8>) {
     let mut buf = vec![0u8; (size * size * 4) as usize];
 
     let (color_l, color_r) = if !state.connected {
-        (COLOR_DIM, COLOR_DIM)
+        (palette.offline, palette.offline)
     } else if state.charger.is_locked {
         (COLOR_AMBER, COLOR_AMBER)
     } else {
@@ -163,9 +207,10 @@ pub fn render_tray_icon(state: &KeyboardState, size: i32, pulse_on: bool) -> (i3
                 state.left.power_source.as_deref(),
                 state.low_battery_threshold,
                 pulse_on,
+                palette.normal,
             )
         } else {
-            COLOR_DIM
+            palette.offline
         };
         let r = if state.right.available {
             half_color(
@@ -174,9 +219,10 @@ pub fn render_tray_icon(state: &KeyboardState, size: i32, pulse_on: bool) -> (i3
                 state.right.power_source.as_deref(),
                 state.low_battery_threshold,
                 pulse_on,
+                palette.normal,
             )
         } else {
-            COLOR_DIM
+            palette.offline
         };
         (l, r)
     };
@@ -215,8 +261,10 @@ pub fn render_tray_icon(state: &KeyboardState, size: i32, pulse_on: bool) -> (i3
 }
 
 /// Convert ARGB32 icon buffer into RGBA8888 (for GTK4 GdkMemoryTexture).
+/// Always uses the default palette: the popover header sits on its own fixed dark card,
+/// so the tray color chosen to match a bar does not apply there.
 pub fn render_rgba_icon(state: &KeyboardState, size: i32) -> (i32, i32, Vec<u8>) {
-    let (w, h, argb) = render_tray_icon(state, size, true);
+    let (w, h, argb) = render_tray_icon(state, size, true, &IconPalette::default());
     let mut rgba = vec![0u8; argb.len()];
     for i in (0..argb.len()).step_by(4) {
         rgba[i] = argb[i + 1];     // R
@@ -233,9 +281,104 @@ mod tests {
 
     #[test]
     fn icon_dimensions_and_nonzero_pixels() {
-        let (w, h, data) = render_tray_icon(&KeyboardState::default(), ICON_SIZE, true);
+        let (w, h, data) = render_tray_icon(&KeyboardState::default(), ICON_SIZE, true, &IconPalette::default());
         assert_eq!((w, h), (32, 32));
         assert_eq!(data.len(), 32 * 32 * 4);
         assert!(data.iter().any(|&b| b != 0));
+    }
+
+    fn online() -> KeyboardState {
+        let mut st = KeyboardState {
+            connected: true,
+            low_battery_threshold: 20,
+            ..Default::default()
+        };
+        for half in [&mut st.left, &mut st.right] {
+            half.available = true;
+            half.level = Some(80);
+        }
+        st
+    }
+
+    /// Color of the most opaque pixel in the left and right image halves.
+    fn solid_colors(st: &KeyboardState, pulse: bool, palette: &IconPalette) -> [[u8; 4]; 2] {
+        let (w, _, data) = render_tray_icon(st, ICON_SIZE, pulse, palette);
+        let mut best = [[0u8; 4]; 2];
+        for (i, px) in data.chunks_exact(4).enumerate() {
+            let side = usize::from(i as i32 % w >= w / 2);
+            if px[0] > best[side][0] {
+                best[side] = px.try_into().unwrap();
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn parses_hex_colors() {
+        let p: IconPalette = "#c0CAf5".parse().unwrap();
+        assert_eq!(p.normal, [255, 0xc0, 0xca, 0xf5]);
+        assert_eq!(p.offline, [115, 0xc0, 0xca, 0xf5]);
+        for bad in [
+            "", "#", "c0caf5", "#fff", "#c0caf", "#c0caf5ff", "#gggggg", "#+0caf5", " #c0caf5",
+            "#c0caf5\n", "white", "#ééé",
+        ] {
+            let err = bad.parse::<IconPalette>().unwrap_err();
+            assert!(err.contains("#rrggbb"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn default_palette_keeps_original_colors() {
+        let p = IconPalette::default();
+        assert_eq!(solid_colors(&online(), true, &p), [[255, 234, 238, 246]; 2]);
+        assert_eq!(
+            solid_colors(&KeyboardState::default(), true, &p),
+            [[115, 168, 178, 194]; 2]
+        );
+    }
+
+    #[test]
+    fn custom_color_applies_to_normal_and_offline_halves() {
+        let p: IconPalette = "#c0caf5".parse().unwrap();
+        let normal = [255, 0xc0, 0xca, 0xf5];
+        let offline = [115, 0xc0, 0xca, 0xf5];
+        let mut st = online();
+        assert_eq!(solid_colors(&st, true, &p), [normal; 2]);
+        st.right.available = false;
+        assert_eq!(solid_colors(&st, true, &p), [normal, offline]);
+        st.connected = false;
+        assert_eq!(solid_colors(&st, true, &p), [offline; 2]);
+    }
+
+    #[test]
+    fn custom_color_leaves_status_colors_unchanged() {
+        let custom: IconPalette = "#c0caf5".parse().unwrap();
+
+        let mut usb = online();
+        usb.left.charging = Some(true);
+        usb.right.charging = Some(true);
+        let mut qi = usb.clone();
+        qi.left.power_source = Some("Qi".to_string());
+        qi.right.power_source = Some("Qi".to_string());
+        let mut low = online();
+        low.left.level = Some(20);
+        low.right.level = Some(5);
+        let mut locked = online();
+        locked.charger.is_locked = true;
+
+        for (st, pulse, want) in [
+            (&usb, true, [255, 110, 231, 148]),
+            (&usb, false, [105, 110, 231, 148]),
+            (&qi, true, [255, 45, 212, 191]),
+            (&qi, false, [105, 45, 212, 191]),
+            (&low, true, [255, 240, 96, 96]),
+            (&locked, true, [255, 245, 185, 76]),
+        ] {
+            assert_eq!(solid_colors(st, pulse, &custom), [want; 2]);
+            assert_eq!(
+                render_tray_icon(st, ICON_SIZE, pulse, &custom),
+                render_tray_icon(st, ICON_SIZE, pulse, &IconPalette::default())
+            );
+        }
     }
 }
