@@ -295,3 +295,50 @@ async fn enabling_alerts_while_already_low_notifies_once() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn stalled_notification_does_not_hold_up_other_polls() {
+    let f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Value(vec![40])).await;
+    let mut notifications = desktop::notifications(&f.session, true).await;
+    let api = f.start().await;
+    wait_for_level(&api, 40).await;
+
+    level.set_read(Reply::Value(vec![16]));
+    let other = api.clone();
+    let first = tokio::spawn(async move { refresh(&other).await });
+    assert_eq!(notifications.next().await.urgency, 1);
+    assert_eq!(get_state(&api).await.left.level, Some(16));
+
+    level.set_read(Reply::Value(vec![43]));
+    let fresh = timeout(Duration::from_millis(500), refresh(&api))
+        .await
+        .expect("Refresh blocked by Notify");
+    assert_eq!(fresh.left.level, Some(43));
+    first.await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_notifications_during_a_read_survives_the_poll() {
+    let f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Value(vec![40])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 40).await;
+
+    level.set_read(Reply::Hang);
+    let other = api.clone();
+    let pending = tokio::spawn(async move { refresh(&other).await });
+    eventually("blocked read", LIMIT, async || level.reads() >= 2).await;
+    let enabled: bool = timeout(
+        Duration::from_millis(500),
+        api.call("SetNotifications", &(false,)),
+    )
+    .await
+    .expect("setting blocked by a poll")
+    .unwrap();
+    assert!(!enabled);
+    assert!(!get_state(&api).await.notifications_enabled);
+    f.bluez.connection.clone().close().await.unwrap();
+    assert!(!pending.await.unwrap().notifications_enabled);
+    assert!(!get_state(&api).await.notifications_enabled);
+}

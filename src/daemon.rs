@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream, interface};
@@ -20,6 +21,7 @@ use crate::tray::{
 use crate::usb::{UsbRoots, scan_usb_keyboards_in};
 use crate::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
+const SESSION_TIMEOUT: Duration = Duration::from_secs(1);
 const NOTIFY_BUS: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
@@ -44,10 +46,8 @@ struct DaemonCore {
     enable_tray: bool,
     show_disconnected: bool,
     state: Arc<RwLock<KeyboardState>>,
-    notifications_enabled: Mutex<bool>,
     last_state: Mutex<Option<KeyboardState>>,
-    poll_lock: Mutex<()>,
-    notifier: Mutex<NotificationTracker>,
+    poll_lock: Mutex<NotificationTracker>,
     ble: Option<BluezBackend>,
     usb_roots: UsbRoots,
     session_bus: Connection,
@@ -57,6 +57,19 @@ impl DaemonCore {
     fn state_json(&self) -> String {
         let st = self.state.read().unwrap();
         serde_json::to_string(&*st).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    async fn publish(&self, force_emit: bool) {
+        // Serialize signals, but let other polls and settings update GetState meanwhile.
+        let mut last = self.last_state.lock().await;
+        let st = self.state.read().unwrap().clone();
+        if !force_emit && last.as_ref().is_some_and(|prev| prev.comparable_eq(&st)) {
+            return;
+        }
+        let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
+        if timeout(SESSION_TIMEOUT, self.emit_updates(&json, &st)).await.is_ok() {
+            *last = Some(st);
+        }
     }
 
     async fn emit_updates(&self, json: &str, st: &KeyboardState) {
@@ -103,16 +116,15 @@ impl DaemonCore {
             "critical" => 2,
             _ => 1,
         };
-        let Ok(proxy) =
-            zbus::Proxy::new(&self.session_bus, NOTIFY_BUS, NOTIFY_PATH, NOTIFY_IFACE).await
-        else {
-            return;
-        };
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("urgency", Value::from(urgency_byte));
         let actions: Vec<&str> = Vec::new();
-        let _ = proxy
-            .call::<_, _, u32>(
+        let _ = timeout(
+            SESSION_TIMEOUT,
+            self.session_bus.call_method(
+                Some(NOTIFY_BUS),
+                NOTIFY_PATH,
+                Some(NOTIFY_IFACE),
                 "Notify",
                 &(
                     "splits",
@@ -124,12 +136,13 @@ impl DaemonCore {
                     hints,
                     -1i32,
                 ),
-            )
-            .await;
+            ),
+        )
+        .await;
     }
 
-    async fn poll_once(&self, force_emit: bool) -> KeyboardState {
-        let _guard = self.poll_lock.lock().await;
+    async fn poll_once(&self, force_emit: bool) {
+        let mut notifier = self.poll_lock.lock().await;
         let ble_state = match &self.ble {
             Some(ble) => ble.poll().await,
             None => None,
@@ -147,40 +160,27 @@ impl DaemonCore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .ok();
-        let notif_enabled = *self.notifications_enabled.lock().await;
-        let new_state = merge_keyboard_states(
-            ble_state,
-            usb_state,
-            notif_enabled,
-            self.low_threshold,
-            now,
-        );
+        let alerts = {
+            // Merge with the current setting in the same critical section as the
+            // write so a concurrent SetNotifications cannot be overwritten.
+            let mut state = self.state.write().unwrap();
+            *state = merge_keyboard_states(
+                ble_state,
+                usb_state,
+                state.notifications_enabled,
+                self.low_threshold,
+                now,
+            );
+            // Alerts can become eligible even when the readings haven't changed.
+            notifier.evaluate(&state)
+        };
+        drop(notifier);
 
-        let mut last = self.last_state.lock().await;
-        let changed = force_emit
-            || last
-                .as_ref()
-                .is_none_or(|prev| !prev.comparable_eq(&new_state));
-
-        *self.state.write().unwrap() = new_state.clone();
-
-        if changed {
-            *last = Some(new_state.clone());
-            drop(last);
-            let json = serde_json::to_string(&new_state).unwrap_or_else(|_| "{}".to_string());
-            self.emit_updates(&json, &new_state).await;
-        } else {
-            drop(last);
-        }
-
-        // Alerts can become eligible even when the readings haven't changed.
-        let alerts = self.notifier.lock().await.evaluate(&new_state);
+        self.publish(force_emit).await;
         for alert in alerts {
             self.send_notification(alert.urgency, &alert.summary, &alert.body)
                 .await;
         }
-
-        new_state
     }
 
     async fn set_charge_limit(&self, policy: &str) -> Result<String, String> {
@@ -204,15 +204,8 @@ impl DaemonCore {
     }
 
     async fn set_notifications(&self, enabled: bool) -> bool {
-        *self.notifications_enabled.lock().await = enabled;
-        let st = {
-            let mut st = self.state.write().unwrap();
-            st.notifications_enabled = enabled;
-            st.clone()
-        };
-        *self.last_state.lock().await = Some(st.clone());
-        let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
-        self.emit_updates(&json, &st).await;
+        self.state.write().unwrap().notifications_enabled = enabled;
+        self.publish(true).await;
         enabled
     }
 
@@ -242,7 +235,7 @@ impl DaemonCore {
                         Ok(())
                     }
                     MENU_ID_NOTIFICATIONS => {
-                        let cur = *self.notifications_enabled.lock().await;
+                        let cur = self.state.read().unwrap().notifications_enabled;
                         self.set_notifications(!cur).await;
                         Ok(())
                     }
@@ -385,10 +378,8 @@ pub async fn run(
         enable_tray,
         show_disconnected,
         state: state.clone(),
-        notifications_enabled: Mutex::new(notifications_enabled),
         last_state: Mutex::new(None),
-        poll_lock: Mutex::new(()),
-        notifier: Mutex::new(NotificationTracker::new(config.low_threshold, 5)),
+        poll_lock: Mutex::new(NotificationTracker::new(config.low_threshold, 5)),
         ble,
         usb_roots: config.usb_roots.clone(),
         session_bus: session_bus.clone(),
