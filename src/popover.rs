@@ -151,39 +151,49 @@ pub async fn run_worker(
     mut actions: UnboundedReceiver<Action>,
 ) -> zbus::Result<()> {
     let proxy = client::proxy(bus).await?;
-    let publish = |raw: String| {
-        if let Ok(state) = serde_json::from_str(&raw) {
-            let _ = states.send(state);
-        }
-    };
     // Subscribe to StateChanged signals before requesting the initial snapshot.
     let mut changes = proxy.receive_signal("StateChanged").await?;
-    if let Ok(raw) = client::get_state(&proxy).await {
-        publish(raw);
+    let mut current = snapshot(&proxy).await;
+    if let Some(state) = &current {
+        let _ = states.send(state.clone());
     }
     // Trigger an automatic background refresh on open so state is always fresh.
     let refresh = proxy.call::<_, _, String>("Refresh", &()).fuse();
     tokio::pin!(refresh);
     // Handle UI actions
     loop {
-        tokio::select! {
+        let raw = tokio::select! {
             result = &mut refresh => {
-                if let Ok(raw) = result {
-                    publish(raw);
-                }
+                result.ok()
             }
             message = changes.next() => {
                 let Some(message) = message else { return Ok(()) };
-                if let Ok(raw) = message.body().deserialize::<String>() {
-                    publish(raw);
-                }
+                message.body().deserialize::<String>().ok()
             }
             action = actions.recv() => {
                 let Some(action) = action else { return Ok(()) };
-                if let Ok(Some(raw)) = action.send(&proxy).await {
-                    publish(raw);
+                match action.send(&proxy).await {
+                    Ok(raw) => raw,
+                    Err(_) => {
+                        // GTK moved the switch already. Reapply the daemon's state,
+                        // or the last confirmed state if the read also failed.
+                        current = snapshot(&proxy).await.or(current);
+                        if let Some(state) = &current {
+                            let _ = states.send(state.clone());
+                        }
+                        continue;
+                    }
                 }
             }
+        };
+        if let Some(state) = raw.and_then(|s| serde_json::from_str::<KeyboardState>(&s).ok()) {
+            let _ = states.send(state.clone());
+            current = Some(state);
         }
     }
+}
+
+async fn snapshot(proxy: &Proxy<'_>) -> Option<KeyboardState> {
+    let raw = client::get_state(proxy).await.ok()?;
+    serde_json::from_str(&raw).ok()
 }

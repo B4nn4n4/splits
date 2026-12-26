@@ -48,6 +48,7 @@ fn keyboard() -> KeyboardState {
 struct FakeDaemon {
     refreshes: Arc<AtomicUsize>,
     change_during_get: bool,
+    reject: bool,
 }
 
 impl FakeDaemon {
@@ -80,6 +81,9 @@ impl FakeDaemon {
     }
 
     fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        if self.reject {
+            return Err(zbus::fdo::Error::Failed("write rejected".into()));
+        }
         let mut state = keyboard();
         state.charger.limit80_effective = match policy.as_str() {
             "on" => Some(true),
@@ -100,11 +104,14 @@ impl FakeDaemon {
         &self,
         enabled: bool,
         #[zbus(connection)] conn: &Connection,
-    ) -> bool {
+    ) -> zbus::fdo::Result<bool> {
+        if self.reject {
+            return Err(zbus::fdo::Error::Failed("notifications rejected".into()));
+        }
         let mut state = keyboard();
         state.notifications_enabled = enabled;
         emit(conn, &state).await;
-        enabled
+        Ok(enabled)
     }
 }
 
@@ -317,4 +324,33 @@ async fn worker_keeps_changes_during_the_initial_snapshot_even_if_refresh_fails(
     let mut worker = Worker::start(&bus).await;
     assert_eq!(worker.next().await, keyboard());
     assert_eq!(worker.next().await, KeyboardState::default());
+}
+
+async fn check_rejection(action: Action) {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon {
+        reject: true,
+        ..Default::default()
+    }
+    .serve(&bus)
+    .await;
+    let mut worker = Worker::start(&bus).await;
+    assert_eq!(worker.next().await, keyboard());
+    assert_eq!(worker.next().await, keyboard());
+    worker.actions.send(action).unwrap();
+    // GTK already moved the switch. It needs a new update even if the state didn't change.
+    let actual = worker.next().await;
+    let v = view(&actual);
+    assert!(!v.charger.unwrap().limit_active);
+    assert!(v.notifications);
+}
+
+#[tokio::test]
+async fn rejected_limit_change_restores_the_effective_limit() {
+    check_rejection(Action::SetLimit(true)).await;
+}
+
+#[tokio::test]
+async fn rejected_alert_change_restores_the_notification_switch() {
+    check_rejection(Action::SetNotifications(false)).await;
 }
