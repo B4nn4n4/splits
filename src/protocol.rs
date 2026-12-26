@@ -343,7 +343,7 @@ pub fn is_zmk_usb_battery_descriptor(rdesc: &[u8]) -> bool {
 }
 
 pub fn decode_ble_split_battery(data: &[u8]) -> Option<HalfBattery> {
-    if data.len() < 4 || data[0] != 1 {
+    if data.len() < 4 || data[0] != 1 || data[1] > 1 {
         return None;
     }
     if data[1] == 0 {
@@ -371,7 +371,7 @@ pub fn decode_ble_split_battery(data: &[u8]) -> Option<HalfBattery> {
 }
 
 pub fn decode_usb_feature2(data: &[u8]) -> Option<HalfBattery> {
-    if data.len() < 4 || data[0] != 2 {
+    if data.len() < 4 || data[0] != 2 || data[1] > 1 {
         return None;
     }
     if data[1] == 0 {
@@ -384,7 +384,7 @@ pub fn decode_usb_feature2(data: &[u8]) -> Option<HalfBattery> {
         });
     }
     let level = data[2];
-    if level > 100 {
+    if level > 100 || data[3] > 1 {
         return None;
     }
     Some(HalfBattery {
@@ -778,6 +778,19 @@ mod tests {
 
         assert_eq!(decode_ble_split_battery(&[2, 1, 50, 0]), None);
         assert_eq!(decode_ble_split_battery(&[1, 1, 101, 0]), None);
+    }
+
+    #[test]
+    fn malformed_availability_is_not_an_empty_battery() {
+        assert_eq!(decode_ble_split_battery(&[1, 255, 0, 0]), None);
+        assert_eq!(decode_usb_feature2(&[2, 255, 0, 0]), None);
+    }
+
+    #[test]
+    fn usb_charging_is_a_boolean_not_ble_charge_flags() {
+        assert_eq!(decode_usb_feature2(&[2, 1, 10, 3]), None);
+        let qi = decode_ble_split_battery(&[1, 1, 10, 3]).unwrap();
+        assert_eq!(qi.power_source.as_deref(), Some("Qi"));
     }
 
     #[test]
