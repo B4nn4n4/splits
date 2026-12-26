@@ -27,10 +27,8 @@ impl NotificationTracker {
     }
 
     pub fn evaluate(&mut self, state: &KeyboardState) -> Vec<Alert> {
-        if !state.notifications_enabled || !state.connected {
-            if !state.connected {
-                self.locked_notified = false;
-            }
+        if !state.connected {
+            self.locked_notified = false;
             return Vec::new();
         }
 
@@ -52,8 +50,10 @@ impl NotificationTracker {
                 || level > self.low_threshold.saturating_add(self.reset_margin)
             {
                 self.low_notified.remove(label);
-            } else if level <= self.low_threshold && !self.low_notified.contains(label) {
-                self.low_notified.insert(label);
+            } else if state.notifications_enabled
+                && level <= self.low_threshold
+                && self.low_notified.insert(label)
+            {
                 alerts.push(Alert {
                     urgency: if level <= 10 { "critical" } else { "normal" },
                     summary: format!("{title}: {label} battery low ({level}%)"),
@@ -66,7 +66,7 @@ impl NotificationTracker {
         }
 
         if state.charger.is_locked {
-            if !self.locked_notified {
+            if state.notifications_enabled && !self.locked_notified {
                 self.locked_notified = true;
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
@@ -87,6 +87,69 @@ impl NotificationTracker {
 mod tests {
     use super::*;
     use crate::protocol::{HalfBattery, HatsuChargerState};
+
+    fn low_and_locked() -> KeyboardState {
+        let mut state = KeyboardState {
+            connected: true,
+            left: HalfBattery {
+                available: true,
+                level: Some(20),
+                charging: Some(false),
+                ..Default::default()
+            },
+            charger: HatsuChargerState {
+                supported: true,
+                mode: Some("locked".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.refresh_derived();
+        state
+    }
+
+    #[test]
+    fn recovery_while_muted_rearms_alerts_without_consuming_them() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_and_locked();
+        let first = tracker.evaluate(&state);
+        assert_eq!(first.len(), 2);
+
+        state.notifications_enabled = false;
+        state.left.level = Some(26);
+        state.charger.mode = Some("armed".into());
+        state.refresh_derived();
+        assert!(tracker.evaluate(&state).is_empty());
+
+        state = low_and_locked();
+        state.notifications_enabled = false;
+        assert!(tracker.evaluate(&state).is_empty());
+        state.notifications_enabled = true;
+        assert_eq!(tracker.evaluate(&state), first);
+        assert!(tracker.evaluate(&state).is_empty());
+    }
+
+    #[test]
+    fn charging_while_muted_rearms_only_the_charging_half() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_and_locked();
+        state.right = state.left.clone();
+        state.right.level = Some(10);
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 3);
+
+        state.notifications_enabled = false;
+        state.left.level = Some(25);
+        state.right.charging = Some(true);
+        assert!(tracker.evaluate(&state).is_empty());
+        state.notifications_enabled = true;
+        state.left.level = Some(20);
+        state.right.charging = Some(false);
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].summary.contains("Right battery low (10%)"));
+        assert_eq!(alerts[0].urgency, "critical");
+    }
 
     #[test]
     fn debounces_low_battery_and_charger_lock() {
