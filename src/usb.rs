@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
@@ -120,19 +120,22 @@ pub fn scan_usb_keyboards_in(
     entries.sort();
 
     let mut grouped: BTreeMap<PathBuf, Vec<(u8, Option<String>, HalfBattery)>> = BTreeMap::new();
+    let mut unreadable = HashSet::new();
     let filter_lower = name_filter.to_lowercase();
 
     for entry in entries {
         let hid_device = entry.join("device");
+        let Some((usb_key, iface_num, product)) = find_usb_interface_info(&hid_device) else {
+            continue;
+        };
         let Ok(rdesc) = fs::read(hid_device.join("report_descriptor")) else {
+            // Without this interface the other half could take its place.
+            unreadable.insert(usb_key);
             continue;
         };
         if !is_zmk_usb_battery_descriptor(&rdesc) {
             continue;
         }
-        let Some((usb_key, iface_num, product)) = find_usb_interface_info(&hid_device) else {
-            continue;
-        };
         if !filter_lower.is_empty()
             && product
                 .as_deref()
@@ -155,7 +158,7 @@ pub fn scan_usb_keyboards_in(
     let mut results = Vec::new();
     for (usb_dir, mut items) in grouped {
         // An unplug while reading either interface invalidates both snapshots.
-        if !usb_dir.is_dir() {
+        if !usb_dir.is_dir() || unreadable.contains(&usb_dir) {
             continue;
         }
         items.sort_by_key(|(iface, _, _)| *iface);

@@ -175,3 +175,15 @@ async fn unplug_during_capacity_read_does_not_hide_the_next_keyboard() {
     assert_eq!(states[0].name.as_deref(), Some("Zen"));
     assert_eq!(states[0].left.level, Some(55));
 }
+
+#[test]
+fn an_unreadable_half_does_not_move_the_other_into_its_place() {
+    let f = UsbFixture::new();
+    let usb = f.keyboard(1, "Hatsu");
+    let left = f.interface(&usb, 1, 0);
+    supply(&left, "left", "78", "Full");
+    supply(&f.interface(&usb, 2, 1), "right", "8", "Discharging");
+    assert_eq!(f.scan("")[0].left.level, Some(78));
+    fs::remove_file(left.join("report_descriptor")).unwrap();
+    assert!(f.scan("").is_empty());
+}
