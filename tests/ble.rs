@@ -173,7 +173,20 @@ async fn hatsu_uses_the_peer_relay_and_falls_back_to_independent_readings() {
     assert_eq!(state.left.charging, None);
     assert_eq!((state.left.level, state.right.level), (Some(80), Some(50)));
     assert_eq!(state.right.charging, None);
-    assert_eq!(ctrl.reads(), 3);
+    assert_eq!(ctrl.reads(), 4, "a refused read is retried once");
+}
+
+#[tokio::test]
+async fn one_refused_control_read_does_not_hide_the_charger() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let ctrl = hatsu_control(&bluez).await;
+    ctrl.queue_reads([Reply::Error("Stale sample"), limit_status(0x03)]);
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let state = backend.poll().await.unwrap();
+    assert!(state.charger.supported);
+    assert_eq!(state.charger.limit80_effective, Some(true));
+    assert_eq!(ctrl.reads(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

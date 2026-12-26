@@ -341,7 +341,14 @@ impl BluezBackend {
         // Hatsu charge control (without voltage)
         let mut charger = HatsuChargerState::default();
         if let Some(ctrl_path) = &dev.hatsu_control_char {
-            if let Some(raw) = read(ctrl_path, GATT_CHAR_IFACE).await {
+            let mut raw = read(ctrl_path, GATT_CHAR_IFACE).await;
+            if raw.is_none() {
+                // The firmware refuses reads while its sample is stale and renews it within a
+                // second. Without a retry the charger controls would vanish until the next poll.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                raw = read(ctrl_path, GATT_CHAR_IFACE).await;
+            }
+            if let Some(raw) = raw {
                 if let Some(decoded) = decode_hatsu_control(&raw) {
                     if left.charging.is_none() {
                         left.charging = Some(decoded.mode.as_deref() == Some("charging"));
