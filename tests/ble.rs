@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use common::PrivateBus;
 use common::bluez::{Attribute, FakeBluez, Reply};
-use splits::ble::BluezBackend;
+use splits::ble::{BluezBackend, CommandError};
 use splits::protocol::{
     BAS_BLS_UUID, BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, SPLIT_BATTERY_PEER_UUID,
     ZMK_STUDIO_SERVICE_UUID,
@@ -305,7 +305,7 @@ async fn stop_charging_writes_the_stop_command() {
 
     control.set_write(Reply::Error("Not Authorized"));
     let err = backend.stop_charging().await.unwrap_err();
-    assert!(err.contains("Not Authorized"), "{err}");
+    assert!(err.to_string().contains("Not Authorized"), "{err}");
 }
 
 #[tokio::test]
@@ -370,7 +370,7 @@ async fn unresponsive_bluez_cannot_block_discovery() {
         .await
         .expect("stop hung")
         .unwrap_err();
-    assert!(err.contains("timed out"), "{err}");
+    assert!(err.to_string().contains("timed out"), "{err}");
 }
 
 #[tokio::test]
@@ -442,7 +442,7 @@ async fn a_write_timeout_reports_an_uncertain_result_and_never_retries() {
         .await
         .expect("write hung")
         .unwrap_err();
-    assert!(err.contains("timed out") && err.contains("may"), "{err}");
+    assert!(matches!(err, CommandError::Unconfirmed(_)), "{err}");
     assert_eq!(ctrl.writes(), [b"stop"]);
 }
 
@@ -491,7 +491,7 @@ async fn old_firmware_supports_stop_but_never_gets_a_limit_write() {
         ctrl.set_read(Reply::Value(vec![0; len]));
         let err = backend.set_charge_limit("off").await.unwrap_err();
         assert!(ctrl.writes().is_empty(), "{len}-byte firmware got a write");
-        assert!(err.contains("support"), "{err}");
+        assert!(err.to_string().contains("support"), "{err}");
     }
     backend.stop_charging().await.unwrap();
     assert_eq!(ctrl.writes(), [b"stop"]);
@@ -505,7 +505,8 @@ async fn limit_does_not_interrupt_an_existing_save() {
     ctrl.queue_reads([limit_status(0x10), limit_status(0x03)]);
     let backend = BluezBackend::new(bus.connect().await, String::new());
     let err = backend.set_charge_limit("on").await.unwrap_err();
-    assert!(err.contains("pending"), "{err}");
+    assert!(err.to_string().contains("pending"), "{err}");
+    assert!(matches!(err, CommandError::Failed(_)), "{err}");
     assert!(ctrl.writes().is_empty());
 }
 
@@ -531,23 +532,26 @@ async fn limit_retries_stale_samples_and_waits_for_flash_without_repeating_the_w
 
 #[tokio::test]
 async fn limit_verification_distinguishes_unreadable_status_from_a_pending_save() {
-    let bus = PrivateBus::start();
-    let bluez = FakeBluez::start(&bus).await;
-    let ctrl = hatsu_control(&bluez).await;
-    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
     for (reply, expected) in [
         (Reply::Hang, "timed out"),
         (Reply::Error("Stale sample"), "Could not read"),
         (limit_status(0x10), "still pending"),
     ] {
+        // A read that timed out can still reach the fake later, so don't share one.
+        let bus = PrivateBus::start();
+        let bluez = FakeBluez::start(&bus).await;
+        let ctrl = hatsu_control(&bluez).await;
         ctrl.queue_reads([limit_status(0), reply]);
+        let backend =
+            BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
         let err = timeout(GUARD, backend.set_charge_limit("default"))
             .await
             .expect("verification hung")
             .unwrap_err();
-        assert!(err.contains(expected), "{err}");
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(matches!(err, CommandError::Unconfirmed(_)), "{err}");
+        assert_eq!(ctrl.writes(), [b"limit:\x00"]);
     }
-    assert_eq!(ctrl.writes(), [b"limit:\x00"; 3]);
 }
 
 #[tokio::test]
@@ -562,7 +566,23 @@ async fn limit_rejects_bad_input_and_propagates_a_refused_write_without_retrying
 
     ctrl.set_write(Reply::Error("Not Authorized"));
     let err = backend.set_charge_limit("on").await.unwrap_err();
-    assert!(err.contains("Not Authorized"), "{err}");
+    assert!(err.to_string().contains("Not Authorized"), "{err}");
     assert_eq!(ctrl.writes(), [b"limit:\x01"]);
     assert_eq!(ctrl.reads(), 1);
+}
+
+#[tokio::test]
+async fn a_poll_that_ran_out_of_time_does_not_wait_to_retry_the_control_read() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:01").await;
+    keyboard.characteristic(BAS_LEVEL_UUID, Reply::Hang).await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(LONG, SHORT);
+    let start = tokio::time::Instant::now();
+    assert!(backend.poll().await.unwrap().connected);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(ctrl.reads(), 0);
 }

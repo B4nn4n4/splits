@@ -1,14 +1,12 @@
 mod common;
-#[path = "common/desktop.rs"]
-mod desktop;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::bluez::{Attribute, FakeBluez, FakeDevice, Reply};
-use common::usb::{UsbFixture, supply};
-use common::{PrivateBus, TempDir, eventually};
+use common::usb::{UsbFixture, stall, supply};
+use common::{PrivateBus, TempDir, desktop, eventually};
 use futures_util::StreamExt;
 use splits::daemon::{self, DaemonConfig};
 use splits::icon::IconPalette;
@@ -192,7 +190,7 @@ async fn gatt_read_signals_do_not_trigger_more_reads() {
 }
 
 #[tokio::test]
-async fn scan_updates_do_not_poll_the_keyboard() {
+async fn other_devices_do_not_make_the_daemon_read_the_keyboard() {
     let f = Fixture::new().await;
     let phone = f.bluez.device("Phone", "AA:BB:CC:DD:EE:03").await;
     let (keyboard, level) = f.zen(Reply::Error("unavailable")).await;
@@ -204,6 +202,15 @@ async fn scan_updates_do_not_poll_the_keyboard() {
         &phone.path,
         "org.bluez.Device1",
         HashMap::from([("RSSI", Value::from(-72i16))]),
+        &[],
+    )
+    .await;
+    // Phones and headphones report their own battery all day.
+    property_change(
+        &f.bluez.connection,
+        &phone.path,
+        "org.bluez.Battery1",
+        HashMap::from([("Percentage", Value::from(51u8))]),
         &[],
     )
     .await;
@@ -713,14 +720,20 @@ async fn ctrl_c_during_initial_poll_shuts_down_cleanly() {
             .build()
             .await
             .unwrap();
-        let dir = TempDir::new();
-        let mut config = config(dir.empty_usb_roots());
+        let usb = std::path::PathBuf::from(std::env::var_os("SPLITS_TEST_USB").unwrap());
+        let mut config = config(UsbRoots {
+            sys_hidraw: usb.join("sys/class/hidraw"),
+            dev: usb.join("dev"),
+        });
         config.enable_tray = true;
         daemon::run(session, Some(system), config).await.unwrap();
         return;
     }
     let f = Fixture::new().await;
     let (_, level) = f.zen(Reply::Hang).await;
+    let usb = UsbFixture::new();
+    let half = usb.interface(&usb.keyboard(1, "Corneish Zen"), 1, 0);
+    stall(&supply(&half, "left", "92", "Discharging").join("capacity"));
     // Only the stub next to this copy of the test executable can be launched.
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -740,6 +753,7 @@ async fn ctrl_c_during_initial_poll_shuts_down_cleanly() {
         .args(["--exact", "ctrl_c_during_initial_poll_shuts_down_cleanly"])
         .env("SPLITS_TEST_SESSION", f.session.address())
         .env("SPLITS_TEST_SYSTEM", f.system.address())
+        .env("SPLITS_TEST_USB", usb.dir.path())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -796,4 +810,88 @@ async fn refresh_recovers_after_a_stalled_bluez_read() {
         .unwrap();
     assert_ne!(decode(reply).updated_at, cached.updated_at);
     assert_eq!(refresh(&api).await.left.level, Some(57));
+}
+
+#[tokio::test]
+async fn stalled_usb_does_not_hold_back_bluetooth_and_recovers() {
+    let mut f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Value(vec![41])).await;
+    let usb = UsbFixture::new();
+    f.config.usb_roots = usb.roots.clone();
+    let api = f.start().await;
+    wait_for_level(&api, 41).await;
+
+    let half = usb.interface(&usb.keyboard(1, "Corneish Zen"), 1, 0);
+    let capacity = supply(&half, "left", "", "Charging").join("capacity");
+    stall(&capacity);
+    level.set_read(Reply::Value(vec![59]));
+    let reply = timeout(
+        Duration::from_secs(8),
+        api.call::<_, _, String>("Refresh", &()),
+    )
+    .await
+    .expect("Refresh is waiting for USB")
+    .unwrap();
+    assert_eq!(decode(reply).left.level, Some(59));
+
+    // Answer the pending read, then let the next poll use USB again.
+    std::fs::write(&capacity, "60\n").unwrap();
+    std::fs::remove_file(&capacity).unwrap();
+    std::fs::write(&capacity, "61\n").unwrap();
+    eventually("USB level", LIMIT, async || {
+        refresh(&api).await.left.level == Some(61)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn waiting_refreshes_share_one_read_that_started_after_them() {
+    let f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Value(vec![41])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 41).await;
+    let before = level.reads();
+    level.set_read_delay(Duration::from_millis(300));
+    let other = api.clone();
+    let running = tokio::spawn(async move { refresh(&other).await });
+    eventually("first refresh", LIMIT, async || level.reads() > before).await;
+
+    level.set_read(Reply::Value(vec![59]));
+    let refresh = async || refresh(&api).await.left.level;
+    let levels = tokio::join!(refresh(), refresh(), refresh());
+    assert_eq!(levels, (Some(59), Some(59), Some(59)));
+    assert_eq!(running.await.unwrap().left.level, Some(41));
+    assert_eq!(level.reads() - before, 2);
+}
+
+#[tokio::test]
+async fn a_low_battery_alert_waits_for_the_notification_service() {
+    let f = Fixture::new().await;
+    f.zen(Reply::Value(vec![9])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 9).await;
+    refresh(&api).await;
+    let mut notifications = desktop::notifications(&f.session, false).await;
+    refresh(&api).await;
+    assert_eq!(notifications.next().await.urgency, 2);
+    refresh(&api).await;
+    assert!(notifications.calls.try_recv().is_err(), "alerted twice");
+}
+
+#[tokio::test]
+async fn clients_can_tell_a_command_with_an_unknown_result() {
+    let f = Fixture::new().await;
+    let control = f.hatsu().await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    control.set_write(Reply::Hang);
+    let error = timeout(
+        Duration::from_secs(8),
+        api.call::<_, _, String>("StopCharging", &()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(splits::client::timed_out(&error), "{error}");
+    assert_eq!(control.writes(), [b"stop"]);
 }

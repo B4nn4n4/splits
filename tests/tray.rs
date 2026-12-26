@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use common::PrivateBus;
-use futures_util::StreamExt;
+use common::{PrivateBus, desktop};
 use splits::icon::render_tray_icon;
 use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
 use splits::tray::*;
@@ -37,7 +36,7 @@ struct Tray {
     state: Arc<RwLock<KeyboardState>>,
     pulse: Arc<AtomicBool>,
     commands: mpsc::UnboundedReceiver<TrayCommand>,
-    _bus: PrivateBus,
+    bus: PrivateBus,
 }
 
 impl Tray {
@@ -89,7 +88,7 @@ impl Tray {
             state,
             pulse,
             commands,
-            _bus: bus,
+            bus,
         }
     }
 
@@ -467,49 +466,22 @@ async fn about_to_show_group_rejects_an_entirely_stale_batch() {
     assert!(matches!(result, Err(zbus::Error::MethodError(..))));
 }
 
-struct Watcher {
-    requests: mpsc::UnboundedSender<String>,
-    hang: bool,
-}
-
-#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
-impl Watcher {
-    async fn register_status_notifier_item(&self, service: String) {
-        self.requests.send(service).unwrap();
-        if self.hang {
-            std::future::pending::<()>().await;
-        }
-    }
-}
-
-async fn watcher(host: &Connection, hang: bool) -> mpsc::UnboundedReceiver<String> {
-    let (requests, rx) = mpsc::unbounded_channel();
-    host.object_server()
-        .at("/StatusNotifierWatcher", Watcher { requests, hang })
-        .await
-        .unwrap();
-    host.request_name("org.kde.StatusNotifierWatcher")
-        .await
-        .unwrap();
-    rx
-}
-
 #[tokio::test]
 async fn registration_reports_whether_the_watcher_acknowledged_the_service_name() {
     let tray = Tray::new(charging(), false).await;
     let service = tray.server.unique_name().unwrap().as_str();
     assert!(!register_tray_item(&tray.server, service).await);
-    let mut requests = watcher(tray.sni.connection(), false).await;
+    let mut watcher = desktop::watcher(&tray.bus, false).await;
     assert!(register_tray_item(&tray.server, service).await);
-    assert_eq!(requests.try_recv().unwrap(), service);
-    assert!(requests.is_empty());
+    assert_eq!(watcher.next().await, service);
+    assert!(watcher.calls.is_empty());
 }
 
 #[tokio::test]
 async fn registration_returns_false_when_the_watcher_never_replies() {
     let tray = Tray::new(charging(), false).await;
     let service = tray.server.unique_name().unwrap().as_str();
-    let mut requests = watcher(tray.sni.connection(), true).await;
+    let mut watcher = desktop::watcher(&tray.bus, true).await;
     let result = timeout(
         Duration::from_secs(3),
         register_tray_item(&tray.server, service),
@@ -517,59 +489,5 @@ async fn registration_returns_false_when_the_watcher_never_replies() {
     .await
     .expect("watcher registration never timed out");
     assert!(!result);
-    assert_eq!(requests.try_recv().unwrap(), service);
-}
-
-#[tokio::test]
-async fn a_hung_watcher_cannot_block_daemon_tray_commands() {
-    use common::TempDir;
-    use splits::daemon::{self, DaemonConfig};
-
-    let bus = PrivateBus::start();
-    let host = host_connection(&bus).await;
-    let mut requests = watcher(&host, true).await;
-    let session = bus.connect().await;
-    let dir = TempDir::new();
-    let config = DaemonConfig {
-        poll_interval: Duration::from_secs(60),
-        low_threshold: 20,
-        name_filter: String::new(),
-        enable_tray: true,
-        show_disconnected: true,
-        notifications_enabled: true,
-        icon_palette: Default::default(),
-        usb_roots: dir.empty_usb_roots(),
-        debug: false,
-    };
-    let daemon = tokio::spawn(async move {
-        daemon::run(session, None, config).await.unwrap();
-    });
-
-    let limit = Duration::from_secs(3);
-    let service = timeout(limit, requests.recv()).await.unwrap().unwrap();
-    let menu = Proxy::new(&host, service, "/MenuBar", "com.canonical.dbusmenu")
-        .await
-        .unwrap();
-    let alerts = async || {
-        let (revision, (_, props, _)): (u32, Item) = menu
-            .call("GetLayout", &(21, 0, vec!["toggle-state"]))
-            .await
-            .unwrap();
-        (revision, i32::try_from(&props["toggle-state"]).unwrap())
-    };
-    let (old, checked) = alerts().await;
-    assert_eq!(checked, 1);
-    let mut updates = menu.receive_signal("LayoutUpdated").await.unwrap();
-    menu.call::<_, _, ()>("Event", &event(21, "clicked"))
-        .await
-        .unwrap();
-    let update = timeout(limit, updates.next())
-        .await
-        .expect("daemon never handled the click")
-        .unwrap();
-    let (published, parent): (u32, i32) = update.body().deserialize().unwrap();
-    assert_eq!(parent, 0);
-    assert!(published > old);
-    assert_eq!(alerts().await, (published, 0));
-    daemon.abort();
+    assert_eq!(watcher.next().await, service);
 }

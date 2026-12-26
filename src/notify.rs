@@ -4,6 +4,8 @@ use crate::protocol::KeyboardState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
+    /// The half this is about, or `None` for the charger.
+    half: Option<&'static str>,
     pub urgency: &'static str,
     pub summary: String,
     pub body: String,
@@ -54,6 +56,7 @@ impl NotificationTracker {
                 && self.low_notified.insert(label)
             {
                 alerts.push(Alert {
+                    half: Some(label),
                     urgency: if level <= 10 { "critical" } else { "normal" },
                     summary: format!("{title}: {label} battery low ({level}%)"),
                     body: format!(
@@ -69,6 +72,7 @@ impl NotificationTracker {
                 self.locked_notified = true;
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
+                    half: None,
                     urgency: "critical",
                     summary: format!("{title}: charger locked ({reason})"),
                     body: "Disconnect power and inspect the keyboard charger state.".to_string(),
@@ -80,6 +84,16 @@ impl NotificationTracker {
         }
 
         alerts
+    }
+
+    /// Raise this alert again on the next poll if it still applies.
+    pub fn undelivered(&mut self, alert: &Alert) {
+        match alert.half {
+            Some(label) => {
+                self.low_notified.remove(label);
+            }
+            None => self.locked_notified = false,
+        }
     }
 }
 

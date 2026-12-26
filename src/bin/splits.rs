@@ -158,7 +158,8 @@ async fn main() {
                 let sys_bus = Connection::system().await.map_err(|e| e.to_string())?;
                 let ctrl = BluezBackend::new(sys_bus, String::new())
                     .set_charge_limit(&value)
-                    .await?;
+                    .await
+                    .map_err(|e| e.to_string())?;
                 println!("{}", serde_json::to_string(&ctrl).unwrap_or_default());
                 Ok(())
             }
@@ -190,7 +191,8 @@ async fn main() {
                 let sys_bus = Connection::system().await.map_err(|e| e.to_string())?;
                 BluezBackend::new(sys_bus, String::new())
                     .stop_charging()
-                    .await?;
+                    .await
+                    .map_err(|e| e.to_string())?;
                 println!("{}", json!({"stopped": true}));
                 Ok(())
             }

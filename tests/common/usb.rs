@@ -74,3 +74,11 @@ pub fn supply(hid: &Path, name: &str, capacity: &str, status: &str) -> PathBuf {
     fs::write(path.join("status"), format!("{status}\n")).unwrap();
     path
 }
+
+/// Make reads of `file` block, like a device that stopped answering.
+pub fn stall(file: &Path) {
+    fs::remove_file(file).unwrap();
+    let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}

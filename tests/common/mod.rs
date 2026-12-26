@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use splits::usb::UsbRoots;
 use zbus::Connection;
 
 pub mod bluez;
+pub mod desktop;
 pub mod usb;
 
 /// A directory that is removed when dropped.
@@ -128,9 +129,12 @@ impl Drop for PrivateBus {
 
 /// Wait until `check` holds, or panic after `limit`.
 pub async fn eventually(what: &str, limit: Duration, mut check: impl AsyncFnMut() -> bool) {
-    let start = Instant::now();
-    while !check().await {
-        assert!(start.elapsed() < limit, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let wait = async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(limit, wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
 }

@@ -1,17 +1,20 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
 use zbus::{Connection, MatchRule, MessageStream, interface};
 
-use crate::ble::{BLUEZ_BUS, BluezBackend};
+use crate::ble::{BATTERY_IFACE, BLUEZ_BUS, BluezBackend, CommandError};
+use crate::client;
 use crate::icon::IconPalette;
-use crate::notify::NotificationTracker;
+use crate::notify::{Alert, NotificationTracker};
 use crate::protocol::{KeyboardState, merge_keyboard_states};
 use crate::tray::{
     DBusMenu, MENU_ID_LIMIT_TOGGLE, MENU_ID_NOTIFICATIONS, MENU_ID_OPEN, MENU_ID_REFRESH,
@@ -22,6 +25,8 @@ use crate::usb::{UsbRoots, scan_usb_keyboards_in};
 use crate::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(1);
+/// The kernel gives up on a USB request after five seconds.
+const USB_TIMEOUT: Duration = Duration::from_secs(6);
 const NOTIFY_BUS: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
@@ -47,14 +52,21 @@ struct DaemonCore {
     show_disconnected: bool,
     state: Arc<RwLock<KeyboardState>>,
     last_state: Mutex<Option<KeyboardState>>,
-    poll_lock: Mutex<NotificationTracker>,
+    /// Held during a poll. Keeps a USB scan that outlived its poll.
+    poll_lock: Mutex<Option<oneshot::Receiver<Vec<KeyboardState>>>>,
+    polls: AtomicU64,
+    notifier: std::sync::Mutex<NotificationTracker>,
     ble: Option<BluezBackend>,
     usb_roots: UsbRoots,
     session_bus: Connection,
 }
 
 fn tray_title(state: &KeyboardState) -> &str {
-    state.model.as_deref().or(state.name.as_deref()).unwrap_or("ZMK Keyboard")
+    state
+        .model
+        .as_deref()
+        .or(state.name.as_deref())
+        .unwrap_or("ZMK Keyboard")
 }
 
 impl DaemonCore {
@@ -124,12 +136,14 @@ impl DaemonCore {
                 .await
             {
                 let rev = menu_ref.get().await.next_revision();
-                let _ = DBusMenu::layout_updated(menu_ref.signal_emitter(), rev, MENU_ID_ROOT).await;
+                let _ =
+                    DBusMenu::layout_updated(menu_ref.signal_emitter(), rev, MENU_ID_ROOT).await;
             }
         }
     }
 
-    async fn send_notification(&self, urgency: &str, summary: &str, body: &str) {
+    /// Returns false if no notification service took the message.
+    async fn send_notification(&self, urgency: &str, summary: &str, body: &str) -> bool {
         let urgency_byte: u8 = match urgency {
             "low" => 0,
             "critical" => 2,
@@ -138,7 +152,7 @@ impl DaemonCore {
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("urgency", Value::from(urgency_byte));
         let actions: Vec<&str> = Vec::new();
-        let _ = timeout(
+        let sent = timeout(
             SESSION_TIMEOUT,
             self.session_bus.call_method(
                 Some(NOTIFY_BUS),
@@ -158,50 +172,93 @@ impl DaemonCore {
             ),
         )
         .await;
+        // Without an answer the message may still appear, so that counts as sent.
+        !matches!(sent, Ok(Err(e)) if !client::timed_out(&e))
     }
 
-    async fn poll_once(&self, force_emit: bool) {
-        let mut notifier = self.poll_lock.lock().await;
-        let ble_state = match &self.ble {
-            Some(ble) => ble.poll().await,
-            None => None,
+    /// Scan USB without letting a stuck device hold up Bluetooth.
+    async fn scan_usb(
+        &self,
+        running: &mut Option<oneshot::Receiver<Vec<KeyboardState>>>,
+    ) -> Vec<KeyboardState> {
+        // Drop a late result. It can be as old as the previous poll.
+        if running
+            .as_mut()
+            .is_some_and(|scan| scan.try_recv() != Err(TryRecvError::Empty))
+        {
+            *running = None;
+        }
+        let scan = running.get_or_insert_with(|| {
+            let (done, scan) = oneshot::channel();
+            let filter = self.name_filter.clone();
+            let roots = self.usb_roots.clone();
+            // The runtime would wait for a blocking task when the daemon exits.
+            std::thread::spawn(move || {
+                let _ = done.send(scan_usb_keyboards_in(
+                    &roots.sys_hidraw,
+                    &roots.dev,
+                    &filter,
+                ));
+            });
+            scan
+        });
+        match timeout(USB_TIMEOUT, scan).await {
+            Ok(result) => {
+                *running = None;
+                result.unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn read_keyboards(&self) -> Vec<Alert> {
+        let polls = self.polls.load(Ordering::SeqCst);
+        let mut usb_scan = self.poll_lock.lock().await;
+        if self.polls.load(Ordering::SeqCst) != polls {
+            // Another caller's poll started after this request, so its result is fresh.
+            return Vec::new();
+        }
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        let ble = async {
+            match &self.ble {
+                Some(ble) => ble.poll().await,
+                None => None,
+            }
         };
-        let filter = self.name_filter.clone();
-        let roots = self.usb_roots.clone();
-        let usb_list = tokio::task::spawn_blocking(move || {
-            scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, &filter)
-        })
-        .await
-        .unwrap_or_default();
+        let (ble_state, usb_list) = tokio::join!(ble, self.scan_usb(&mut usb_scan));
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .ok();
-        let alerts = {
-            // Merge with the current setting in the same critical section as the
-            // write so a concurrent SetNotifications cannot be overwritten.
-            let mut state = self.state.write().unwrap();
-            *state = merge_keyboard_states(
-                ble_state,
-                usb_list,
-                state.notifications_enabled,
-                self.low_threshold,
-                now,
-            );
-            // Alerts can become eligible even when the readings haven't changed.
-            notifier.evaluate(&state)
-        };
-        drop(notifier);
+        // Merge with the current setting in the same critical section as the
+        // write so a concurrent SetNotifications cannot be overwritten.
+        let mut state = self.state.write().unwrap();
+        *state = merge_keyboard_states(
+            ble_state,
+            usb_list,
+            state.notifications_enabled,
+            self.low_threshold,
+            now,
+        );
+        // Alerts can become eligible even when the readings haven't changed.
+        self.notifier.lock().unwrap().evaluate(&state)
+    }
 
+    async fn poll_once(&self, force_emit: bool) {
+        let alerts = self.read_keyboards().await;
         self.publish(force_emit).await;
         for alert in alerts {
-            self.send_notification(alert.urgency, &alert.summary, &alert.body)
-                .await;
+            if !self
+                .send_notification(alert.urgency, &alert.summary, &alert.body)
+                .await
+            {
+                self.notifier.lock().unwrap().undelivered(&alert);
+            }
         }
     }
 
-    async fn set_charge_limit(&self, policy: &str) -> Result<String, String> {
+    async fn set_charge_limit(&self, policy: &str) -> Result<String, CommandError> {
         let ble = self
             .ble
             .as_ref()
@@ -211,7 +268,7 @@ impl DaemonCore {
         result.map(|_| self.state_json())
     }
 
-    async fn stop_charging(&self) -> Result<String, String> {
+    async fn stop_charging(&self) -> Result<String, CommandError> {
         let ble = self
             .ble
             .as_ref()
@@ -243,7 +300,7 @@ impl DaemonCore {
                 self.poll_once(true).await;
             }
             TrayCommand::MenuAction(id) => {
-                let res: Result<(), String> = match id {
+                let res: Result<(), CommandError> = match id {
                     MENU_ID_OPEN => {
                         self.toggle_popover();
                         Ok(())
@@ -258,13 +315,8 @@ impl DaemonCore {
                         Ok(())
                     }
                     MENU_ID_LIMIT_TOGGLE => {
-                        let cur_on = self
-                            .state
-                            .read()
-                            .unwrap()
-                            .charger
-                            .limit80_effective
-                            == Some(true);
+                        let cur_on =
+                            self.state.read().unwrap().charger.limit80_effective == Some(true);
                         let next = if cur_on { "off" } else { "on" };
                         self.set_charge_limit(next).await.map(|_| ())
                     }
@@ -273,11 +325,22 @@ impl DaemonCore {
                 };
                 if let Err(err) = res {
                     eprintln!("splitsd: menu action {id} failed: {err}");
-                    self.send_notification("normal", "ZMK Keyboard action failed", &err)
-                        .await;
+                    self.send_notification(
+                        "normal",
+                        "ZMK Keyboard action failed",
+                        &err.to_string(),
+                    )
+                    .await;
                 }
             }
         }
+    }
+}
+
+fn command_error(error: CommandError) -> zbus::fdo::Error {
+    match error {
+        CommandError::Failed(message) => zbus::fdo::Error::Failed(message),
+        CommandError::Unconfirmed(message) => zbus::fdo::Error::TimedOut(message),
     }
 }
 
@@ -300,14 +363,11 @@ impl SplitsApi {
         self.core
             .set_charge_limit(&policy)
             .await
-            .map_err(zbus::fdo::Error::Failed)
+            .map_err(command_error)
     }
 
     async fn stop_charging(&self) -> zbus::fdo::Result<String> {
-        self.core
-            .stop_charging()
-            .await
-            .map_err(zbus::fdo::Error::Failed)
+        self.core.stop_charging().await.map_err(command_error)
     }
 
     async fn set_notifications(&self, enabled: bool) -> bool {
@@ -318,14 +378,16 @@ impl SplitsApi {
     async fn state_changed(ctx: &SignalEmitter<'_>, payload: &str) -> zbus::Result<()>;
 }
 
-fn bluez_changed(msg: &zbus::Message) -> bool {
+/// Whether a BlueZ signal can change what the daemon shows. `shown` is the path of
+/// the keyboard it shows now.
+fn bluez_changed(msg: &zbus::Message, shown: Option<&str>) -> bool {
     // A scan adds and removes a bare Device1 for every advertiser in range. Only a
-    // connected device, its battery and GATT objects or an adapter can matter here.
+    // connected device, its GATT objects or an adapter can matter here. Battery1
+    // never decides which keyboard is chosen, and phones and headphones have it too.
     let relevant = |iface: &str| {
         matches!(
             iface,
             "org.bluez.Adapter1"
-                | "org.bluez.Battery1"
                 | "org.bluez.GattService1"
                 | "org.bluez.GattCharacteristic1"
                 | "org.bluez.GattDescriptor1"
@@ -336,17 +398,24 @@ fn bluez_changed(msg: &zbus::Message) -> bool {
     match header.member().map(|m| m.as_str()) {
         Some("InterfacesAdded") => {
             type Interfaces<'a> = HashMap<&'a str, HashMap<&'a str, Value<'a>>>;
-            let Ok((_, added)) = body.deserialize::<(ObjectPath<'_>, Interfaces<'_>)>() else {
+            let Ok((path, added)) = body.deserialize::<(ObjectPath<'_>, Interfaces<'_>)>() else {
                 return false;
             };
             added.iter().any(|(iface, props)| {
                 let connected = props.get("Connected") == Some(&Value::from(true));
-                relevant(iface) || (*iface == "org.bluez.Device1" && connected)
+                relevant(iface)
+                    || (*iface == "org.bluez.Device1" && connected)
+                    || (*iface == BATTERY_IFACE && shown == Some(path.as_str()))
             })
         }
-        Some("InterfacesRemoved") => body
-            .deserialize::<(ObjectPath<'_>, Vec<&str>)>()
-            .is_ok_and(|(_, removed)| removed.into_iter().any(relevant)),
+        Some("InterfacesRemoved") => {
+            body.deserialize::<(ObjectPath<'_>, Vec<&str>)>()
+                .is_ok_and(|(path, removed)| {
+                    removed.into_iter().any(|iface| {
+                        relevant(iface) || (iface == BATTERY_IFACE && shown == Some(path.as_str()))
+                    })
+                })
+        }
         Some("PropertiesChanged") => {
             // BlueZ also reports Value after every GATT read, including our own.
             let Ok((iface, changed, invalidated)) =
@@ -354,20 +423,27 @@ fn bluez_changed(msg: &zbus::Message) -> bool {
             else {
                 return false;
             };
-            changed.keys().copied().chain(invalidated).any(|key| {
-                matches!(
-                    (iface, key),
+            let path = header.path().map(|p| p.as_str());
+            changed
+                .keys()
+                .copied()
+                .chain(invalidated)
+                .any(|key| match (iface, key) {
                     ("org.bluez.Device1", "Connected" | "ServicesResolved")
-                        | ("org.bluez.Battery1", "Percentage")
-                        | ("org.bluez.Adapter1", "Powered")
-                )
-            })
+                    | ("org.bluez.Adapter1", "Powered") => true,
+                    (BATTERY_IFACE, "Percentage") => path == shown,
+                    _ => false,
+                })
         }
         _ => false,
     }
 }
 
-async fn watch_bluez(bus: Connection, wakeup: mpsc::Sender<()>) -> zbus::Result<()> {
+async fn watch_bluez(
+    bus: Connection,
+    state: Arc<RwLock<KeyboardState>>,
+    wakeup: mpsc::Sender<()>,
+) -> zbus::Result<()> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(BLUEZ_BUS)?
@@ -381,7 +457,8 @@ async fn watch_bluez(bus: Connection, wakeup: mpsc::Sender<()>) -> zbus::Result<
     loop {
         tokio::select! {
             Some(Ok(msg)) = signals.next() => {
-                if !bluez_changed(&msg) {
+                let shown = state.read().unwrap().ble_path.clone();
+                if !bluez_changed(&msg, shown.as_deref()) {
                     continue;
                 }
             }
@@ -441,7 +518,9 @@ pub async fn run(
         show_disconnected,
         state: state.clone(),
         last_state: Mutex::new(None),
-        poll_lock: Mutex::new(NotificationTracker::new(config.low_threshold, 5)),
+        poll_lock: Mutex::new(None),
+        polls: AtomicU64::new(0),
+        notifier: std::sync::Mutex::new(NotificationTracker::new(config.low_threshold, 5)),
         ble,
         usb_roots: config.usb_roots.clone(),
         session_bus: session_bus.clone(),
@@ -482,7 +561,7 @@ pub async fn run(
     // Watch BlueZ signals for immediate wakeup
     let (wake_tx, mut wake_rx) = mpsc::channel(1);
     if let Some(bus) = system_bus {
-        tokio::spawn(watch_bluez(bus, wake_tx));
+        tokio::spawn(watch_bluez(bus, state.clone(), wake_tx));
     }
 
     if enable_tray {
