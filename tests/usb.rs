@@ -39,6 +39,10 @@ impl Fixture {
     fn keyboard(&self, port: u8, product: &str) -> PathBuf {
         let usb = self.dir.path().join(format!("sys/devices/usb1/1-{port}"));
         fs::create_dir_all(&usb).unwrap();
+        let hub = usb.parent().unwrap();
+        fs::write(hub.join("idVendor"), "1d6b\n").unwrap();
+        fs::write(hub.join("idProduct"), "0002\n").unwrap();
+        fs::write(hub.join("product"), "USB root hub\n").unwrap();
         fs::write(usb.join("idVendor"), "1d50\n").unwrap();
         fs::write(usb.join("idProduct"), "615e\n").unwrap();
         fs::write(usb.join("product"), format!("{product}\n")).unwrap();
@@ -123,7 +127,7 @@ fn skips_unrelated_hid_and_incomplete_device_trees() {
     fs::remove_file(other.join("idVendor")).unwrap();
     let missing = f.interface(&f.keyboard(3, "Hatsu"), 1, 4);
     fs::remove_file(missing.join("report_descriptor")).unwrap();
-    assert!(f.scan("").is_empty());
+    assert_eq!(f.scan(""), []);
     fs::remove_dir_all(&f.roots.sys_hidraw).unwrap();
     assert!(f.scan("").is_empty());
 }

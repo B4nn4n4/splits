@@ -70,23 +70,19 @@ fn read_sysfs_power_supply(hid_device_dir: &Path) -> Option<HalfBattery> {
 
 fn find_usb_interface_info(hid_device_dir: &Path) -> Option<(PathBuf, u8, Option<String>)> {
     let resolved = fs::canonicalize(hid_device_dir).ok()?;
-    let mut iface_num: Option<u8> = None;
-    let mut usb_dev_dir: Option<&Path> = None;
+    let interface = resolved
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("bInterfaceNumber").is_file())?;
+    let raw = read_trimmed(&interface.join("bInterfaceNumber"))?;
+    let iface = u8::from_str_radix(&raw, 16).ok()?;
 
-    for parent in resolved.ancestors().skip(1) {
-        if iface_num.is_none() && parent.join("bInterfaceNumber").is_file() {
-            if let Some(raw) = read_trimmed(&parent.join("bInterfaceNumber")) {
-                iface_num = u8::from_str_radix(&raw, 16).ok();
-            }
-        }
-        if parent.join("idVendor").is_file() && parent.join("idProduct").is_file() {
-            usb_dev_dir = Some(parent);
-            break;
-        }
+    // The interface belongs to its immediate USB parent. An upstream hub
+    // also has vendor and product IDs and must never stand in for it.
+    let usb_dir = interface.parent()?;
+    if !usb_dir.join("idVendor").is_file() || !usb_dir.join("idProduct").is_file() {
+        return None;
     }
-
-    let usb_dir = usb_dev_dir?;
-    let iface = iface_num?;
     let product = read_trimmed(&usb_dir.join("product")).filter(|p| !p.is_empty());
     Some((usb_dir.to_path_buf(), iface, product))
 }
