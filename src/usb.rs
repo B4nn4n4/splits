@@ -64,7 +64,7 @@ fn read_sysfs_power_supply(hid_device_dir: &Path) -> Option<HalfBattery> {
     None
 }
 
-fn find_usb_interface_info(hid_device_dir: &Path) -> Option<(String, u8, Option<String>)> {
+fn find_usb_interface_info(hid_device_dir: &Path) -> Option<(PathBuf, u8, Option<String>)> {
     let resolved = fs::canonicalize(hid_device_dir).ok()?;
     let mut iface_num: Option<u8> = None;
     let mut usb_dev_dir: Option<&Path> = None;
@@ -84,7 +84,7 @@ fn find_usb_interface_info(hid_device_dir: &Path) -> Option<(String, u8, Option<
     let usb_dir = usb_dev_dir?;
     let iface = iface_num?;
     let product = read_trimmed(&usb_dir.join("product")).filter(|p| !p.is_empty());
-    Some((usb_dir.to_string_lossy().to_string(), iface, product))
+    Some((usb_dir.to_path_buf(), iface, product))
 }
 
 /// Where to look for hidraw devices. Tests point this at fixture directories.
@@ -119,7 +119,7 @@ pub fn scan_usb_keyboards_in(
     let mut entries: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
 
-    let mut grouped: BTreeMap<String, Vec<(u8, Option<String>, HalfBattery)>> = BTreeMap::new();
+    let mut grouped: BTreeMap<PathBuf, Vec<(u8, Option<String>, HalfBattery)>> = BTreeMap::new();
     let filter_lower = name_filter.to_lowercase();
 
     for entry in entries {
@@ -153,7 +153,11 @@ pub fn scan_usb_keyboards_in(
     }
 
     let mut results = Vec::new();
-    for (_key, mut items) in grouped {
+    for (usb_dir, mut items) in grouped {
+        // An unplug while reading either interface invalidates both snapshots.
+        if !usb_dir.is_dir() {
+            continue;
+        }
         items.sort_by_key(|(iface, _, _)| *iface);
         let product = items
             .iter()

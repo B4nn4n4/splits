@@ -164,3 +164,53 @@ fn unnamed_keyboards_require_an_empty_filter() {
     assert!(f.scan("ZMK").is_empty());
     assert_eq!(f.scan("")[0].name.as_deref(), Some("ZMK Keyboard"));
 }
+
+#[tokio::test]
+async fn unplug_during_capacity_read_does_not_hide_the_next_keyboard() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let unplug = f.keyboard(1, "Hatsu");
+    let left = f.interface(&unplug, 1, 0);
+    supply(&left, "left", "37", "Charging");
+    let right = f.interface(&unplug, 2, 1);
+    let capacity = supply(&right, "right", "", "").join("capacity");
+    fs::remove_file(&capacity).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&capacity)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other = f.interface(&f.keyboard(2, "Zen"), 1, 2);
+    supply(&other, "left", "55", "Discharging");
+
+    // Opening the writer succeeds only when the scan has reached this file.
+    // Hold it open until unplug so even the already-read left half is stale.
+    let roots = f.roots.clone();
+    let scan = std::thread::spawn(move || scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, ""));
+    let mut writer = None;
+    common::eventually(
+        "scan reading capacity",
+        Duration::from_secs(3),
+        async || {
+            writer = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&capacity)
+                .ok();
+            writer.is_some()
+        },
+    )
+    .await;
+    fs::remove_dir_all(unplug).unwrap();
+    drop(writer);
+
+    let states = scan.join().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].name.as_deref(), Some("Zen"));
+    assert_eq!(states[0].left.level, Some(55));
+}
