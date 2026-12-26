@@ -133,6 +133,27 @@ impl DBusMenu {
         }
         items
     }
+
+    // Return whether the ID exists, even for non-actionable items and non-click events.
+    fn handle_event(&self, items: &[MenuItem], id: i32, event: &str) -> bool {
+        let Some((_, props, _)) = items.iter().find(|item| item.0 == id) else {
+            return false;
+        };
+        if event == "clicked"
+            && props.get("enabled") == Some(&ov_bool(true))
+            && props.get("visible") == Some(&ov_bool(true))
+        {
+            let _ = self.tx.send(TrayCommand::MenuAction(id));
+        }
+        true
+    }
+}
+
+fn group_errors(count: usize, missing: Vec<i32>) -> fdo::Result<Vec<i32>> {
+    if count > 0 && missing.len() == count {
+        return Err(fdo::Error::InvalidArgs("No matching menu items".into()));
+    }
+    Ok(missing)
 }
 
 #[interface(name = "com.canonical.dbusmenu")]
@@ -202,26 +223,33 @@ impl DBusMenu {
     }
 
     fn event(&self, item_id: i32, event_id: String, _data: Value<'_>, _timestamp: u32) {
-        if event_id == "clicked" {
-            let _ = self.tx.send(TrayCommand::MenuAction(item_id));
-        }
+        self.handle_event(&self.items(&[]), item_id, &event_id);
     }
 
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> fdo::Result<Vec<i32>> {
+        let items = self.items(&[]);
+        let count = events.len();
+        let mut missing = Vec::new();
         for (item_id, event_id, _, _) in events {
-            if event_id == "clicked" {
-                let _ = self.tx.send(TrayCommand::MenuAction(item_id));
+            if !self.handle_event(&items, item_id, &event_id) {
+                missing.push(item_id);
             }
         }
-        Vec::new()
+        group_errors(count, missing)
     }
 
     fn about_to_show(&self, _item_id: i32) -> bool {
         false
     }
 
-    fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
-        (Vec::new(), Vec::new())
+    fn about_to_show_group(&self, ids: Vec<i32>) -> fdo::Result<(Vec<i32>, Vec<i32>)> {
+        let items = self.items(&[]);
+        let count = ids.len();
+        let missing = ids
+            .into_iter()
+            .filter(|id| !items.iter().any(|item| item.0 == *id))
+            .collect();
+        Ok((Vec::new(), group_errors(count, missing)?))
     }
 
     #[zbus(signal)]

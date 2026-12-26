@@ -333,3 +333,137 @@ async fn single_property_queries_include_the_menu_root() {
         .unwrap();
     assert_eq!(i32::try_from(checked).unwrap(), 1);
 }
+
+fn event(id: i32, name: &str) -> (i32, &str, OwnedValue, u32) {
+    (id, name, OwnedValue::from(0), 123)
+}
+
+impl Tray {
+    async fn click(&self, id: i32) {
+        self.menu
+            .call::<_, _, ()>("Event", &event(id, "clicked"))
+            .await
+            .unwrap();
+    }
+
+    fn expect_actions(&mut self, ids: &[i32]) {
+        for expected in ids {
+            let cmd = self.commands.try_recv().unwrap();
+            assert!(
+                matches!(cmd, TrayCommand::MenuAction(id) if id == *expected),
+                "expected action {expected}, got {cmd:?}"
+            );
+        }
+        assert!(
+            self.commands.is_empty(),
+            "unexpected command: {:?}",
+            self.commands.try_recv()
+        );
+    }
+}
+
+#[tokio::test]
+async fn clicks_send_one_command_per_visible_action_only() {
+    let mut tray = Tray::new(charging(), false).await;
+    for id in [0, 1, 4, 12, 15, 20, 21, 22, 999] {
+        tray.click(id).await;
+    }
+    tray.menu
+        .call::<_, _, ()>("Event", &event(15, "hovered"))
+        .await
+        .unwrap();
+    tray.expect_actions(&[1, 12, 15, 21, 22]);
+}
+
+#[tokio::test]
+async fn stale_charger_clicks_cannot_reach_the_daemon() {
+    let mut tray = Tray::new(charging(), false).await;
+    tray.state.write().unwrap().charger.can_stop = false;
+    tray.click(15).await;
+    tray.click(12).await;
+    tray.expect_actions(&[12]);
+
+    *tray.state.write().unwrap() = charging();
+    tray.state.write().unwrap().connected = false;
+    tray.click(12).await;
+    tray.click(15).await;
+    tray.expect_actions(&[]);
+
+    *tray.state.write().unwrap() = charging();
+    tray.state.write().unwrap().charger.supported = false;
+    tray.click(12).await;
+    tray.click(15).await;
+    tray.expect_actions(&[]);
+}
+
+#[tokio::test]
+async fn grouped_clicks_obey_the_same_visibility_and_action_rules() {
+    let mut tray = Tray::new(charging(), false).await;
+    tray.state.write().unwrap().charger.can_stop = false;
+    let events = vec![
+        event(12, "clicked"),
+        event(0, "clicked"),
+        event(4, "clicked"),
+        event(15, "clicked"),
+        event(22, "opened"),
+        event(999, "clicked"),
+        event(22, "clicked"),
+    ];
+    let errors: Vec<i32> = tray.menu.call("EventGroup", &(events,)).await.unwrap();
+    tray.expect_actions(&[12, 22]);
+    assert_eq!(errors, [15, 999]);
+}
+
+#[tokio::test]
+async fn groups_report_unknown_ids_even_for_non_click_events() {
+    let tray = Tray::new(KeyboardState::default(), false).await;
+    let events = vec![
+        event(0, "opened"),
+        event(12, "hovered"),
+        event(999, "closed"),
+    ];
+    let errors: Vec<i32> = tray.menu.call("EventGroup", &(events,)).await.unwrap();
+    assert_eq!(errors, [12, 999]);
+    assert!(tray.commands.is_empty());
+}
+
+#[tokio::test]
+async fn about_to_show_group_reports_missing_items_without_requesting_updates() {
+    let tray = Tray::new(KeyboardState::default(), false).await;
+    let (updates, errors): (Vec<i32>, Vec<i32>) = tray
+        .menu
+        .call("AboutToShowGroup", &(vec![0, 15, 20, 999],))
+        .await
+        .unwrap();
+    assert!(updates.is_empty());
+    assert_eq!(errors, [15, 999]);
+    assert!(
+        !tray
+            .menu
+            .call::<_, _, bool>("AboutToShow", &(0,))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn event_group_rejects_an_entirely_stale_batch() {
+    let tray = Tray::new(KeyboardState::default(), false).await;
+    let events = vec![event(12, "clicked"), event(15, "clicked")];
+    let result = tray
+        .menu
+        .call::<_, _, Vec<i32>>("EventGroup", &(events,))
+        .await;
+    assert!(matches!(result, Err(zbus::Error::MethodError(..))));
+    assert!(tray.commands.is_empty());
+}
+
+#[tokio::test]
+async fn about_to_show_group_rejects_an_entirely_stale_batch() {
+    let tray = Tray::new(KeyboardState::default(), false).await;
+    let result = tray
+        .menu
+        .call::<_, _, (Vec<i32>, Vec<i32>)>("AboutToShowGroup", &(vec![12, 15],))
+        .await;
+    assert!(matches!(result, Err(zbus::Error::MethodError(..))));
+}
