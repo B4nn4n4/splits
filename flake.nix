@@ -33,6 +33,7 @@
             pkgs.rustc
             pkgs.rustfmt
             pkgs.clippy
+            pkgs.dbus
             pkgs.pkg-config
           ];
           buildInputs = [

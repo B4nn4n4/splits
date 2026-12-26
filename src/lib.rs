@@ -1,4 +1,5 @@
 pub mod ble;
+pub mod daemon;
 pub mod icon;
 pub mod notify;
 pub mod protocol;

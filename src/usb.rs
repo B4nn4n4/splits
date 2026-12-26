@@ -87,8 +87,25 @@ fn find_usb_interface_info(hid_device_dir: &Path) -> Option<(String, u8, Option<
     Some((usb_dir.to_string_lossy().to_string(), iface, product))
 }
 
+/// Where to look for hidraw devices. Tests point this at fixture directories.
+#[derive(Debug, Clone)]
+pub struct UsbRoots {
+    pub sys_hidraw: PathBuf,
+    pub dev: PathBuf,
+}
+
+impl Default for UsbRoots {
+    fn default() -> Self {
+        Self {
+            sys_hidraw: PathBuf::from("/sys/class/hidraw"),
+            dev: PathBuf::from("/dev"),
+        }
+    }
+}
+
 pub fn scan_usb_keyboards(name_filter: &str) -> Vec<KeyboardState> {
-    scan_usb_keyboards_in(Path::new("/sys/class/hidraw"), Path::new("/dev"), name_filter)
+    let roots = UsbRoots::default();
+    scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, name_filter)
 }
 
 pub fn scan_usb_keyboards_in(
