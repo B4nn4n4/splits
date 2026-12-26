@@ -703,6 +703,11 @@ mod tests {
             Some(1)
         );
         assert_eq!(decode_cpf_description(&[1, 2, 3]), None);
+        assert_eq!(decode_cpf_description(&[4, 0, 0xad, 0x27, 1, 1]), None);
+        assert_eq!(
+            decode_cpf_description(&[4, 0, 0xad, 0x27, 1, 0x34, 0x12]),
+            Some(0x1234)
+        );
     }
 
     #[test]
@@ -717,6 +722,15 @@ mod tests {
         assert!(chg.charging);
         assert_eq!(chg.wired_power, "connected");
         assert_eq!(chg.charge_state, "charging");
+
+        // charge_state.c: powered but inactive at the Hatsu cutoff. The
+        // firmware keeps wireless power unknown even on Qi-capable boards.
+        let idle = decode_bls(&[0, 0x73, 0]).unwrap();
+        assert_eq!(idle.wired_power, "connected");
+        assert_eq!(idle.wireless_power, "unknown");
+        assert_eq!(idle.charge_state, "discharging_inactive");
+        assert!(!idle.charging);
+        assert!(decode_bls(&[0, 0x73]).is_none());
     }
 
     #[test]
@@ -750,8 +764,53 @@ mod tests {
         assert_eq!(encode_hatsu_limit_command("default").unwrap(), b"limit:\x00");
         assert_eq!(encode_hatsu_limit_command("on").unwrap(), b"limit:\x01");
         assert_eq!(encode_hatsu_limit_command("off").unwrap(), b"limit:\x02");
+        assert_eq!(encode_hatsu_limit_command(" OFF ").unwrap(), b"limit:\x02");
         assert!(encode_hatsu_limit_command("invalid").is_err());
         assert_eq!(encode_hatsu_stop_command(), b"stop");
+    }
+
+    #[test]
+    fn hatsu_control_extensions_follow_the_firmware_build() {
+        // hatsu_charger.c read_control: status, optional source byte,
+        // then hatsu_limit_status() with the session's capped bit.
+        let mut frame = [0; 23];
+        frame[0] = 8;
+        frame[1] = 5;
+        frame[16..18].copy_from_slice(&[0xff, 0xff]);
+        frame[20] = 0x03;
+        assert!(decode_hatsu_control(&frame[..19]).is_none());
+        assert!(decode_hatsu_control(&frame).is_none());
+        let base = decode_hatsu_control(&frame[..20]).unwrap();
+        assert_eq!(base.mode.as_deref(), Some("locked"));
+        assert_eq!(base.reason.as_deref(), Some("fault"));
+        assert_eq!(base.seconds, Some(u16::MAX));
+        assert!(base.is_locked && !base.can_stop && !base.valid);
+        assert_eq!(base.vbus, None);
+        assert_eq!(base.power_source, None);
+
+        let wired = decode_hatsu_control(&frame[..21]).unwrap();
+        assert_eq!(wired.power_source.as_deref(), Some("USB"));
+        assert_eq!(wired.p0_05, Some(true));
+        assert_eq!(wired.qi_awake, None);
+        assert_eq!(wired.idle, None);
+        assert_eq!(wired.green80, None);
+        assert_eq!(wired.limit80_policy, None);
+
+        frame[0] = 13;
+        frame[20] = 0xe8;
+        frame[21] = 0x3c;
+        let extended = decode_hatsu_control(&frame[..22]).unwrap();
+        assert_eq!(extended.mode.as_deref(), Some("qi-loss"));
+        assert!(!extended.can_stop && !extended.is_locked);
+        assert_eq!(extended.qi_awake, Some(false));
+        assert_eq!(extended.idle, Some(true));
+        assert_eq!(extended.green80, Some(true));
+        assert_eq!(extended.limit80_effective, Some(false));
+        assert_eq!(extended.limit80_policy.as_deref(), Some("off"));
+        assert_eq!(extended.limit80_default, Some(true));
+        assert_eq!(extended.limit80_pending, Some(true));
+        assert_eq!(extended.limit80_save_error, Some(true));
+        assert_eq!(extended.limit80_capped, Some(false));
     }
 
     #[test]
@@ -778,6 +837,15 @@ mod tests {
 
         assert_eq!(decode_ble_split_battery(&[2, 1, 50, 0]), None);
         assert_eq!(decode_ble_split_battery(&[1, 1, 101, 0]), None);
+        assert_eq!(decode_ble_split_battery(&[1, 1, 0]), None);
+        assert_eq!(decode_usb_feature2(&[2, 1, 0]), None);
+        assert_eq!(decode_usb_feature2(&[2, 1, 101, 0]), None);
+        // USB Input 1 offsets percentage by one. Only Feature 2 is plain percent.
+        assert_eq!(decode_usb_feature2(&[1, 101, 1, 0]), None);
+        assert_eq!(
+            decode_usb_feature2(&[2, 1, 100, 0]).unwrap().level,
+            Some(100)
+        );
     }
 
     #[test]
