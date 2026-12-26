@@ -493,13 +493,21 @@ pub fn merge_keyboard_states(
     merged
 }
 
-pub fn format_half_summary(label: &str, half: &HalfBattery) -> Option<String> {
+fn format_half_level(half: &HalfBattery) -> Option<String> {
     if !half.available {
         return None;
     }
     let level = half.level?;
-    let bolt = if half.charging == Some(true) { "⚡" } else { "" };
-    Some(format!("{label} {level}%{bolt}"))
+    let bolt = if half.charging == Some(true) {
+        "⚡"
+    } else {
+        ""
+    };
+    Some(format!("{level}%{bolt}"))
+}
+
+pub fn format_half_summary(label: &str, half: &HalfBattery) -> Option<String> {
+    Some(format!("{label} {}", format_half_level(half)?))
 }
 
 pub fn format_tooltip(state: &KeyboardState) -> String {
@@ -556,40 +564,12 @@ pub fn format_waybar_payload(state: &KeyboardState, show_disconnected: bool) -> 
         });
     }
 
-    let mut halves = Vec::new();
-    if state.left.available
-        && let Some(level) = state.left.level
-    {
-        let bolt = if state.left.charging == Some(true) {
-            "⚡"
-        } else {
-            ""
-        };
-        halves.push(format!("L {level}%{bolt}"));
-    }
-    if state.right.available
-        && let Some(level) = state.right.level
-    {
-        let bolt = if state.right.charging == Some(true) {
-            "⚡"
-        } else {
-            ""
-        };
-        halves.push(format!("R {level}%{bolt}"));
-    }
-
-    let text = if halves.is_empty() {
-        "󰌌".to_string()
-    } else if halves.len() == 1 {
-        let level = if state.left.available {
-            state.left.level.unwrap_or(0)
-        } else {
-            state.right.level.unwrap_or(0)
-        };
-        let bolt = if state.any_charging { "⚡" } else { "" };
-        format!("󰌌 {level}%{bolt}")
-    } else {
-        format!("󰌌 {}", halves.join(" "))
+    let left = format_half_level(&state.left);
+    let right = format_half_level(&state.right);
+    let text = match (left, right) {
+        (None, None) => "󰌌".to_string(),
+        (Some(level), None) | (None, Some(level)) => format!("󰌌 {level}"),
+        (Some(l), Some(r)) => format!("󰌌 L {l} R {r}"),
     };
 
     let mut classes = vec!["connected".to_string(), state.transport.replace('+', "-")];
@@ -681,6 +661,26 @@ mod tests {
         let first = merge_keyboard_states(None, usb, true, 20, None);
         assert_eq!(first.left.level, Some(92));
         assert_eq!(first.transport, "usb");
+    }
+
+    #[test]
+    fn waybar_uses_the_only_reported_level_in_partial_state_json() {
+        let mut state = keyboard("Zen", "ble", 41);
+        state.left.level = None;
+        state.right = decode_ble_split_battery(&[1, 1, 76, 1]).unwrap();
+        state.refresh_derived();
+        // The CLI accepts optional levels from GetState and StateChanged.
+        let payload = serde_json::to_string(&state).unwrap();
+        let received: KeyboardState = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            format_waybar_payload(&received, false),
+            json!({
+                "text": "󰌌 76%⚡",
+                "tooltip": "Corneish Zen (BLE)\nRight: 76%⚡",
+                "class": ["connected", "ble", "charging"],
+                "percentage": 76
+            })
+        );
     }
 
     #[test]
