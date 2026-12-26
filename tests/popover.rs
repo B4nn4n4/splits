@@ -9,7 +9,7 @@ use splits::popover::{Action, Update, run_worker, view};
 use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use zbus::Connection;
 
@@ -51,6 +51,8 @@ struct FakeDaemon {
     change_during_get: bool,
     reject: bool,
     hang_on_write: bool,
+    /// Answer Refresh with the state from before this notification.
+    late_refresh: Option<Arc<Notify>>,
 }
 
 impl FakeDaemon {
@@ -74,15 +76,24 @@ impl FakeDaemon {
         serde_json::to_string(&keyboard()).unwrap()
     }
 
-    fn refresh(&self) -> zbus::fdo::Result<String> {
+    async fn refresh(&self, #[zbus(connection)] conn: &Connection) -> zbus::fdo::Result<String> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         if self.change_during_get {
             return Err(zbus::fdo::Error::Failed("refresh unavailable".into()));
         }
+        if let Some(release) = &self.late_refresh {
+            release.notified().await;
+        } else {
+            emit(conn, &keyboard()).await;
+        }
         Ok(serde_json::to_string(&keyboard()).unwrap())
     }
 
-    async fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+    async fn set_charge_limit(
+        &self,
+        policy: String,
+        #[zbus(connection)] conn: &Connection,
+    ) -> zbus::fdo::Result<String> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         if self.hang_on_write {
             std::future::pending::<()>().await;
@@ -97,12 +108,14 @@ impl FakeDaemon {
             _ => return Err(zbus::fdo::Error::Failed(policy)),
         };
         state.charger.limit80_policy = Some(policy);
+        emit(conn, &state).await;
         Ok(serde_json::to_string(&state).unwrap())
     }
 
-    fn stop_charging(&self) -> String {
+    async fn stop_charging(&self, #[zbus(connection)] conn: &Connection) -> String {
         let mut state = keyboard();
         state.charger.can_stop = false;
+        emit(conn, &state).await;
         serde_json::to_string(&state).unwrap()
     }
 
@@ -439,4 +452,66 @@ async fn a_slow_write_does_not_block_updates_and_reports_an_uncertain_result() {
     );
     assert_eq!(result.state, Some(keyboard()));
     assert_eq!(daemon.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_replacement_daemon_does_not_get_clicks_meant_for_the_old_one() {
+    let bus = PrivateBus::start();
+    let old = FakeDaemon {
+        hang_on_write: true,
+        ..Default::default()
+    };
+    let server = old.serve(&bus).await;
+    let mut worker = Worker::start(&bus).await;
+    worker.next().await;
+    worker.next().await;
+    worker.actions.send(Action::SetLimit(true)).unwrap();
+    eventually("first write", LIMIT, async || {
+        old.writes.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    worker.actions.send(Action::SetLimit(false)).unwrap();
+    server.release_name(BUS_NAME).await.unwrap();
+    assert!(worker.update().await.is_none());
+    let new = FakeDaemon::default();
+    let _new_server = new.serve(&bus).await;
+    eventually("Refresh from the replacement", LIMIT, async || {
+        new.refreshes.load(Ordering::SeqCst) != 0
+    })
+    .await;
+    // A click made after the restart still works, and is the only one to arrive.
+    worker.actions.send(Action::SetLimit(true)).unwrap();
+    eventually("new click", LIMIT, async || {
+        new.writes.load(Ordering::SeqCst) != 0
+    })
+    .await;
+    while worker.next().await.charger.limit80_policy.as_deref() != Some("on") {}
+    assert_eq!(new.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_late_refresh_reply_does_not_undo_a_newer_change() {
+    let bus = PrivateBus::start();
+    let release = Arc::new(Notify::new());
+    let daemon = FakeDaemon {
+        late_refresh: Some(release.clone()),
+        ..Default::default()
+    };
+    let server = daemon.serve(&bus).await;
+    let mut worker = Worker::start(&bus).await;
+    assert!(worker.next().await.notifications_enabled);
+    eventually("refresh started", LIMIT, async || {
+        daemon.refreshes.load(Ordering::SeqCst) != 0
+    })
+    .await;
+    worker
+        .actions
+        .send(Action::SetNotifications(false))
+        .unwrap();
+    assert!(!worker.next().await.notifications_enabled);
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    emit(&server, &KeyboardState::default()).await;
+    // Nothing from the late reply sits between the two changes.
+    assert_eq!(worker.next().await, KeyboardState::default());
 }

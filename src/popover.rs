@@ -135,20 +135,18 @@ pub enum Action {
 }
 
 impl Action {
-    async fn send(self, proxy: &Proxy<'_>) -> zbus::Result<Option<String>> {
-        match self {
+    async fn send(self, proxy: &Proxy<'_>) -> zbus::Result<()> {
+        let reply = match self {
             Self::SetLimit(active) => {
                 let policy = if active { "on" } else { "off" };
-                proxy.call("SetChargeLimit", &(policy,)).await.map(Some)
+                proxy.call_method("SetChargeLimit", &(policy,)).await
             }
-            Self::StopCharging => proxy.call("StopCharging", &()).await.map(Some),
+            Self::StopCharging => proxy.call_method("StopCharging", &()).await,
             Self::SetNotifications(enabled) => {
-                proxy
-                    .call::<_, _, bool>("SetNotifications", &(enabled,))
-                    .await?;
-                Ok(None)
+                proxy.call_method("SetNotifications", &(enabled,)).await
             }
-        }
+        };
+        reply.map(|_| ())
     }
 }
 
@@ -175,6 +173,8 @@ pub async fn run_worker(
                 if owner.is_none() {
                     return Ok(());
                 }
+                // The next daemon can show another keyboard. Forget clicks meant for this one.
+                while actions.try_recv().is_ok() {}
             }
             result = follow_daemon(&proxy, &states, &mut actions) => return result,
         }
@@ -205,19 +205,24 @@ async fn follow_daemon(
     });
     tokio::pin!(replies);
     loop {
-        let raw = tokio::select! {
-            result = &mut refresh => {
-                result.ok()
-            }
+        // The daemon signals each change before it replies, so replies carry nothing
+        // new. Showing them could bring back a state from before a later signal.
+        tokio::select! {
+            biased;
             message = changes.next() => {
                 let Some(message) = message else { return Ok(()) };
-                message.body().deserialize::<String>().ok()
+                let raw = message.body().deserialize::<String>().ok();
+                let Some(state) = raw.and_then(|s| serde_json::from_str(&s).ok()) else {
+                    continue;
+                };
+                current.state = Some(state);
             }
             reply = replies.next() => {
                 let Some((hardware, result)) = reply else { return Ok(()) };
-                current.warning = None;
+                let warned = current.warning.take().is_some();
                 match result {
-                    Ok(raw) => raw,
+                    Ok(()) if !warned => continue,
+                    Ok(()) => {}
                     Err(err) => {
                         // GTK moved the switch already. Reapply the daemon's state,
                         // or the last confirmed state if the read also failed.
@@ -225,16 +230,12 @@ async fn follow_daemon(
                             current.warning = Some(client::TIMEOUT_WARNING);
                         }
                         current.state = snapshot(proxy).await.or(current.state);
-                        let _ = states.send(current.clone());
-                        continue;
                     }
                 }
             }
-        };
-        if let Some(state) = raw.and_then(|s| serde_json::from_str::<KeyboardState>(&s).ok()) {
-            current.state = Some(state);
-            let _ = states.send(current.clone());
+            _ = &mut refresh => continue,
         }
+        let _ = states.send(current.clone());
     }
 }
 
