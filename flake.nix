@@ -37,6 +37,11 @@
             pkgs.clippy
             pkgs.dbus
             pkgs.pkg-config
+            # For scripts/verify.sh and scripts/check-popover.sh
+            pkgs.bubblewrap
+            pkgs.grim
+            pkgs.sway
+            pkgs.wtype
           ];
           buildInputs = [
             pkgs.gtk4

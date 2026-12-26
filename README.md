@@ -43,3 +43,5 @@ It accepts `null` or a `#rrggbb` string and maps to `splitsd --icon-color '#rrgg
 nix develop
 cargo test --all-targets
 ```
+
+[VERIFY.md](VERIFY.md) describes the full check: tests, package, modules and the popover, all without a keyboard.

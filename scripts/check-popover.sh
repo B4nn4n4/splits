@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# From the dev shell: nix shell nixpkgs#sway nixpkgs#wtype nixpkgs#grim -c scripts/check-popover.sh [screenshot.png]
+# Open and toggle the popover in a headless compositor. Run it in the dev shell:
+#   nix develop --no-write-lock-file -c scripts/check-popover.sh [screenshot.png]
 set -euo pipefail
 
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK I3SOCK HYPRLAND_INSTANCE_SIGNATURE
