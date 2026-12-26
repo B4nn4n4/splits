@@ -372,13 +372,18 @@ impl BluezBackend {
         path: &str,
         wait_for_save: bool,
     ) -> Result<HatsuChargerState, String> {
+        const ATTEMPTS: u32 = 15;
+        let retry_delay = Duration::from_millis(200).min(self.call_timeout / ATTEMPTS);
         let start = Instant::now();
         let mut pending = false;
         // The firmware can refuse a stale sample even on a healthy connection.
         // Share one read timeout across retries and never retry the write.
-        for attempt in 0..15 {
+        for attempt in 0..ATTEMPTS {
             if attempt != 0 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                if self.call_timeout.saturating_sub(start.elapsed()) <= retry_delay {
+                    break;
+                }
+                tokio::time::sleep(retry_delay).await;
             }
             let Some(remaining) = self.call_timeout.checked_sub(start.elapsed()) else {
                 break;

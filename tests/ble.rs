@@ -505,7 +505,7 @@ async fn limit_retries_stale_samples_and_waits_for_flash_without_repeating_the_w
         Reply::Error("Stale sample"),
         limit_status(0x03),
     ]);
-    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
     let state = backend.set_charge_limit("on").await.unwrap();
     assert_eq!(state.limit80_pending, Some(false));
     assert_eq!(state.limit80_policy.as_deref(), Some("on"));
