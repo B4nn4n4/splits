@@ -200,21 +200,25 @@ impl KeyboardState {
     }
 }
 
+const MODEL_ALIASES: &[(&str, &str)] = &[
+    ("hatsu", "Hatsu"),
+    ("zen", "Corneish Zen"),
+    ("corneish", "Corneish Zen"),
+    ("corneishzen", "Corneish Zen"),
+    ("tracktyl", "Tractyl"),
+    ("tractyl", "Tractyl"),
+];
+
 pub fn infer_model(name: Option<&str>) -> Option<String> {
     let raw = name?.trim();
     if raw.is_empty() {
         return None;
     }
     let lower = raw.to_lowercase();
-    if lower.contains("hatsu") {
-        Some("Hatsu".to_string())
-    } else if lower.contains("zen") || lower.contains("corneish") {
-        Some("Corneish Zen".to_string())
-    } else if lower.contains("tracktyl") || lower.contains("tractyl") {
-        Some("Tractyl".to_string())
-    } else {
-        Some(raw.to_string())
-    }
+    let model = MODEL_ALIASES
+        .iter()
+        .find_map(|&(alias, model)| lower.contains(alias).then_some(model));
+    Some(model.unwrap_or(raw).to_string())
 }
 
 pub fn decode_bas_level(data: &[u8]) -> Option<u8> {
@@ -418,13 +422,49 @@ fn merge_half(usb: &HalfBattery, ble: &HalfBattery) -> HalfBattery {
     }
 }
 
+// Display names allow substrings. For pairing require an unambiguous model word:
+// e.g. "Frozen" contains "zen", and a custom BLE name may differ from USB.
+fn known_model(state: &KeyboardState) -> Option<&'static str> {
+    let name = state.name.as_deref().or(state.model.as_deref())?;
+    let mut models = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|word| {
+            MODEL_ALIASES
+                .iter()
+                .find_map(|&(alias, model)| word.eq_ignore_ascii_case(alias).then_some(model))
+        });
+    let first = models.next()?;
+    models.all(|model| model == first).then_some(first)
+}
+
+fn select_usb_keyboard(
+    ble: Option<&KeyboardState>,
+    usb: impl IntoIterator<Item = KeyboardState>,
+) -> Option<KeyboardState> {
+    let mut candidates = usb.into_iter();
+    let Some(target) = ble.and_then(known_model) else {
+        return candidates.next();
+    };
+    let mut fallback = None;
+    for candidate in candidates {
+        match known_model(&candidate) {
+            Some(model) if model == target => return Some(candidate),
+            None if fallback.is_none() => fallback = Some(candidate),
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// Pass the full USB scan to prefer a matching model, or one optional keyboard.
 pub fn merge_keyboard_states(
     ble: Option<KeyboardState>,
-    usb: Option<KeyboardState>,
+    usb: impl IntoIterator<Item = KeyboardState>,
     notifications_enabled: bool,
     low_battery_threshold: u8,
     updated_at: Option<f64>,
 ) -> KeyboardState {
+    let usb = select_usb_keyboard(ble.as_ref(), usb);
     let mut merged = match (ble, usb) {
         (None, None) => KeyboardState::default(),
         (Some(b), None) => b,
@@ -577,6 +617,71 @@ pub fn format_waybar_payload(state: &KeyboardState, show_disconnected: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keyboard(name: &str, transport: &str, level: u8) -> KeyboardState {
+        KeyboardState {
+            connected: true,
+            name: Some(name.into()),
+            model: infer_model(Some(name)),
+            transport: transport.into(),
+            left: HalfBattery {
+                available: true,
+                level: Some(level),
+                source: Some(transport.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn different_known_models_keep_ble_batteries_and_controls_together() {
+        let mut ble = keyboard("Hatsu Left", "ble", 23);
+        ble.ble_path = Some("/keyboard".into());
+        ble.charger = decode_hatsu_control(&[0; 20]).unwrap();
+        let expected = merge_keyboard_states(Some(ble.clone()), None, false, 23, Some(1.5));
+        assert!(expected.any_low);
+        for product in ["Corneish Zen", "TRACKTYL"] {
+            let usb = keyboard(product, "usb", 92);
+            let merged = merge_keyboard_states(Some(ble.clone()), Some(usb), false, 23, Some(1.5));
+            assert_eq!(merged, expected);
+        }
+    }
+
+    #[test]
+    fn aliases_and_unknown_product_names_still_merge() {
+        for (name, product) in [
+            ("Tracktyl", "Tractyl Left"),
+            ("Corneish Zen", "ZEN"),
+            ("Hatsu Left", "ZMK Keyboard"),
+            ("Hatsu Left", "Frozen Split"),
+            ("My board", "Zen"),
+            ("Custom BLE", "Custom USB"),
+        ] {
+            let ble = keyboard(name, "ble", 32);
+            let usb = keyboard(product, "usb", 81);
+            let state = merge_keyboard_states(Some(ble), Some(usb), true, 20, None);
+            assert_eq!(state.transport, "usb+ble", "{name} / {product}");
+            assert_eq!(state.name.as_deref(), Some(name));
+            assert_eq!(state.left.level, Some(81));
+        }
+    }
+
+    #[test]
+    fn prefers_a_matching_usb_model_but_keeps_scan_order_without_ble() {
+        let usb = [
+            keyboard("Corneish Zen", "usb", 92),
+            keyboard("ZMK Keyboard", "usb", 60),
+            keyboard("Angry Miao Hatsu", "usb", 27),
+        ];
+        let ble = keyboard("Hatsu Left", "ble", 23);
+        let merged = merge_keyboard_states(Some(ble), usb.clone(), true, 20, None);
+        assert_eq!(merged.left.level, Some(27));
+        assert_eq!(merged.transport, "usb+ble");
+        let first = merge_keyboard_states(None, usb, true, 20, None);
+        assert_eq!(first.left.level, Some(92));
+        assert_eq!(first.transport, "usb");
+    }
 
     #[test]
     fn bas_level_and_cpf() {
