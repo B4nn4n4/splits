@@ -87,6 +87,17 @@ impl DaemonCore {
             let _ = SplitsApi::state_changed(iface_ref.signal_emitter(), json).await;
         }
         if self.enable_tray {
+            // Elapsed charge time belongs in StateChanged, but no tray property
+            // or menu item displays it.
+            if let Some(prev) = previous
+                && prev.charger.seconds != st.charger.seconds
+            {
+                let mut prev = prev.clone();
+                prev.charger.seconds = st.charger.seconds;
+                if prev.comparable_eq(st) {
+                    return;
+                }
+            }
             if let Ok(sni_ref) = self
                 .session_bus
                 .object_server()

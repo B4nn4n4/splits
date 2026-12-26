@@ -21,7 +21,7 @@ use splits::tray::{
 use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::time::{sleep, timeout};
-use zbus::zvariant::Value;
+use zbus::zvariant::{OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 const LIMIT: Duration = Duration::from_secs(3);
@@ -529,4 +529,41 @@ async fn tray_announces_a_new_keyboard_title() {
         .expect("missing NewTitle")
         .unwrap();
     assert_eq!(tray.get_property::<String>("Title").await.unwrap(), "Hatsu");
+}
+
+type MenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+async fn layout(menu: &Proxy<'_>) -> (u32, MenuItem) {
+    menu.call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn elapsed_seconds_reach_clients_without_invalidating_the_menu() {
+    let mut f = Fixture::new().await;
+    f.config.enable_tray = true;
+    let control = f.hatsu().await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    let menu = menu(&api).await;
+    let mut changes = api.receive_signal("StateChanged").await.unwrap();
+    let mut layouts = menu.receive_signal("LayoutUpdated").await.unwrap();
+    let (rev, items) = layout(&menu).await;
+
+    control.set_read(control_value(5, 11, 0x04));
+    refresh(&api).await;
+    assert_eq!(next_state(&mut changes).await.charger.seconds, Some(11));
+    let (next_rev, next_items) = layout(&menu).await;
+    assert_eq!(items, next_items);
+    assert_eq!(rev, next_rev);
+
+    control.set_read(control_value(7, 0, 0x04));
+    refresh(&api).await;
+    let update = timeout(LIMIT, layouts.next()).await.unwrap().unwrap();
+    let (published, parent): (u32, i32) = update.body().deserialize().unwrap();
+    let (new_rev, new_items) = layout(&menu).await;
+    assert_ne!(items, new_items);
+    assert!(new_rev > rev);
+    assert_eq!((published, parent), (new_rev, 0));
 }
