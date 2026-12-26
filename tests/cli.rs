@@ -5,7 +5,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use common::bluez::{FakeBluez, Reply};
-use common::{PrivateBus, TempDir};
+use common::{PrivateBus, TempDir, eventually};
 use serde_json::{Value, json};
 use splits::cli::Snapshot;
 use splits::protocol::{
@@ -365,7 +365,16 @@ async fn closing_the_watch_pipe_after_one_line_exits_quietly() {
                 .is_some()
         );
         drop(lines);
-        emit(&daemon, &disconnected()).await;
+        // A concurrent fork can briefly hold the read end until exec. Keep
+        // publishing until the writer observes the closed pipe.
+        eventually("watch exited on broken pipe", LIMIT, async || {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            emit(&daemon, &disconnected()).await;
+            false
+        })
+        .await;
         let output = timeout(LIMIT, child.wait_with_output())
             .await
             .unwrap()
