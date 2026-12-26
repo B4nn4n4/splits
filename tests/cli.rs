@@ -1,6 +1,5 @@
 mod common;
 
-use std::fs;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
@@ -9,9 +8,7 @@ use common::usb::{UsbFixture, supply};
 use common::{PrivateBus, TempDir, eventually};
 use serde_json::{Value, json};
 use splits::cli::Snapshot;
-use splits::protocol::{
-    HATSU_CONTROL_UUID, HalfBattery, KeyboardState, USB_BATTERY_DESC_FRAGMENTS,
-};
+use splits::protocol::{HATSU_CONTROL_UUID, HalfBattery, KeyboardState};
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -223,24 +220,10 @@ async fn status_and_waybar_prefer_the_daemon() {
 async fn without_a_daemon_queries_scan_only_fixture_devices_and_honor_the_filter() {
     let bus = PrivateBus::start();
     let client = bus.connect().await;
-    let dir = TempDir::new();
-    let roots = dir.empty_usb_roots();
-    let usb = dir.path().join("usb");
-    let interface = usb.join("interface");
-    let device = interface.join("device");
-    let battery = device.join("power_supply/battery");
-    fs::create_dir_all(&battery).unwrap();
-    fs::write(usb.join("product"), "Hatsu").unwrap();
-    fs::write(usb.join("idVendor"), "1d50").unwrap();
-    fs::write(usb.join("idProduct"), "615e").unwrap();
-    fs::write(interface.join("bInterfaceNumber"), "02").unwrap();
-    fs::write(
-        device.join("report_descriptor"),
-        USB_BATTERY_DESC_FRAGMENTS.concat(),
-    )
-    .unwrap();
-    fs::write(battery.join("capacity"), "57").unwrap();
-    std::os::unix::fs::symlink(interface, roots.sys_hidraw.join("hidraw0")).unwrap();
+    let usb = UsbFixture::new();
+    let half = usb.interface(&usb.keyboard(1, "Hatsu"), 1, 0);
+    supply(&half, "left", "57", "Discharging");
+    let roots = usb.roots;
 
     let status = Snapshot::Status { pretty: false };
     let state = json_value(
@@ -466,7 +449,7 @@ async fn timed_out_commands_warn_of_possible_success_and_do_not_retry() {
 }
 
 #[tokio::test]
-async fn a_hung_daemon_does_not_trigger_a_direct_poll() {
+async fn status_reads_the_keyboard_itself_if_the_daemon_does_not_answer() {
     let bus = PrivateBus::start();
     let _daemon = FakeDaemon::Hung.serve(&bus).await;
     let client = zbus::connection::Builder::address(bus.address())
@@ -475,15 +458,17 @@ async fn a_hung_daemon_does_not_trigger_a_direct_poll() {
         .build()
         .await
         .unwrap();
-    let dir = TempDir::new();
-    let query = Snapshot::Status { pretty: false };
-    let _ = query
+    let usb = UsbFixture::new();
+    let half = usb.interface(&usb.keyboard(1, "Hatsu"), 1, 0);
+    supply(&half, "left", "57", "Charging");
+    let state = Snapshot::Status { pretty: false }
         .read(
             Some(&client),
-            async { panic!("retried on system bus") },
-            &dir.empty_usb_roots(),
+            async { Err(zbus::Error::Failure("offline".into())) },
+            &usb.roots,
             "",
         )
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(json_value(&state)["left"]["level"], 57);
 }

@@ -15,7 +15,7 @@ pub enum Snapshot {
 }
 
 impl Snapshot {
-    /// Only connect to BlueZ and scan USB when the daemon isn't running.
+    /// Only connect to BlueZ and scan USB when the daemon doesn't answer.
     pub async fn read(
         &self,
         session: Option<&Connection>,
@@ -26,7 +26,7 @@ impl Snapshot {
         let raw = match session {
             Some(bus) => {
                 let proxy = client::proxy(bus).await?;
-                optional_reply(client::get_state(&proxy).await)?
+                client::get_state(&proxy).await.ok()
             }
             None => None,
         };
