@@ -1,15 +1,15 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{PrivateBus, eventually};
-use splits::popover::{Action, Update, run_worker, view};
+use splits::popover::{Action, Daemon, Update, run_worker, view};
 use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::process::Command;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 use zbus::Connection;
 
@@ -53,8 +53,8 @@ struct FakeDaemon {
     hang_on_write: bool,
     /// Answer Refresh with the state from before this notification.
     late_refresh: Option<Arc<Notify>>,
-    /// Never answer this many GetState calls.
-    lost_gets: Arc<AtomicUsize>,
+    /// Never answer the first GetState call.
+    lost_get: Arc<AtomicBool>,
 }
 
 impl FakeDaemon {
@@ -72,10 +72,7 @@ impl FakeDaemon {
 #[zbus::interface(name = "dev.b4nn4n4.Splits1")]
 impl FakeDaemon {
     async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> String {
-        let lost = self
-            .lost_gets
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        if lost.is_ok() {
+        if self.lost_get.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
         if self.change_during_get {
@@ -289,9 +286,9 @@ async fn emit(conn: &Connection, state: &KeyboardState) {
 }
 
 struct Worker {
-    actions: mpsc::UnboundedSender<(u64, Action)>,
+    actions: mpsc::UnboundedSender<(Daemon, Action)>,
     /// The daemon behind the last update, which is what a click refers to.
-    shown: u64,
+    shown: Daemon,
     states: mpsc::UnboundedReceiver<Update>,
     task: tokio::task::JoinHandle<zbus::Result<()>>,
 }
@@ -307,7 +304,7 @@ impl Worker {
         let task = tokio::spawn(async move { run_worker(&conn, state_tx, action_rx).await });
         Self {
             actions,
-            shown: 0,
+            shown: None,
             states,
             task,
         }
@@ -326,12 +323,12 @@ impl Worker {
             .await
             .expect("missing popover update")
             .expect("worker exited");
-        self.shown = update.daemon;
+        self.shown = update.daemon.clone();
         update
     }
 
     fn click(&self, action: Action) {
-        self.actions.send((self.shown, action)).unwrap();
+        self.actions.send((self.shown.clone(), action)).unwrap();
     }
 }
 
@@ -486,7 +483,8 @@ async fn a_replacement_daemon_does_not_get_clicks_meant_for_the_old_one() {
     })
     .await;
     worker.click(Action::SetLimit(false));
-    server.release_name(BUS_NAME).await.unwrap();
+    let shown = worker.shown.clone();
+    server.close().await.unwrap();
     let new = FakeDaemon::default();
     let _new_server = new.serve(&bus).await;
     eventually("Refresh from the replacement", LIMIT, async || {
@@ -495,8 +493,7 @@ async fn a_replacement_daemon_does_not_get_clicks_meant_for_the_old_one() {
     .await;
     // The popover still shows the old daemon until it draws the next updates.
     worker.click(Action::StopCharging);
-    while worker.update().await.is_some() {}
-    worker.next().await;
+    while worker.update().await.is_none() || worker.shown == shown {}
     // A click on the new state works, and is the only one to arrive.
     worker.click(Action::SetLimit(true));
     eventually("new click", LIMIT, async || {
@@ -537,7 +534,7 @@ async fn worker_recovers_when_only_the_first_get_state_is_lost() {
     let release = Arc::new(Notify::new());
     release.notify_one();
     let _server = FakeDaemon {
-        lost_gets: Arc::new(AtomicUsize::new(1)),
+        lost_get: Arc::new(AtomicBool::new(true)),
         // A real daemon signals nothing if a refresh finds no change.
         late_refresh: Some(release),
         ..Default::default()
@@ -553,4 +550,53 @@ async fn worker_recovers_when_only_the_first_get_state_is_lost() {
     let mut worker = Worker::with_connection(conn);
     assert!(worker.update().await.is_none());
     assert_eq!(worker.next().await, keyboard());
+}
+
+#[tokio::test]
+async fn a_click_during_a_restart_never_reaches_the_replacement() {
+    let bus = PrivateBus::start();
+    let server = FakeDaemon::default().serve(&bus).await;
+    let (state_tx, mut states) = mpsc::unbounded_channel();
+    let (actions, action_rx) = mpsc::unbounded_channel();
+    let (freeze, frozen) = oneshot::channel::<oneshot::Sender<()>>();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let address = bus.address().to_string();
+    // A thread of its own, as in splits-ui, lets the test hold the worker back.
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let conn = zbus::connection::Builder::address(address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                frozen.await.unwrap().send(()).unwrap();
+                let _ = resumed.recv();
+            });
+            run_worker(&conn, state_tx, action_rx).await.unwrap();
+        });
+    });
+    let mut update = async || timeout(LIMIT, states.recv()).await.unwrap().unwrap();
+    update().await;
+    let shown = update().await.daemon;
+
+    let (confirm, confirmed) = oneshot::channel();
+    freeze.send(confirm).unwrap();
+    confirmed.await.unwrap();
+    actions.send((shown, Action::StopCharging)).unwrap();
+    server.close().await.unwrap();
+    let new = FakeDaemon::default();
+    let _new_server = new.serve(&bus).await;
+    drop(resume);
+    eventually("Refresh from the replacement", LIMIT, async || {
+        new.refreshes.load(Ordering::SeqCst) != 0
+    })
+    .await;
+    assert_eq!(new.writes.load(Ordering::SeqCst), 0);
+    drop(states);
+    worker.join().unwrap();
 }

@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use splits::client;
 use splits::icon::render_rgba_icon;
 use splits::protocol::KeyboardState;
-use splits::popover::{self, Action, HalfView, Update};
+use splits::popover::{self, Action, Daemon, HalfView, Update};
 
 const POPOVER_CSS: &str = r#"
 window.splits-window {
@@ -170,7 +170,7 @@ struct UiWidgets {
     notif_sub: Label,
     warning: Label,
     syncing_switches: Rc<RefCell<bool>>,
-    daemon: Rc<Cell<u64>>,
+    daemon: Rc<RefCell<Daemon>>,
 }
 
 fn make_half_row(name: &str) -> (GtkBox, HalfRowWidgets) {
@@ -230,7 +230,7 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
 }
 
 fn apply_state(w: &UiWidgets, update: &Update) {
-    w.daemon.set(update.daemon);
+    *w.daemon.borrow_mut() = update.daemon.clone();
     let st = update.state.as_ref();
     w.warning.set_text(update.warning.unwrap_or_default());
     w.warning.set_visible(update.warning.is_some());
@@ -256,7 +256,7 @@ fn apply_state(w: &UiWidgets, update: &Update) {
 
 fn spawn_dbus_worker(
     state_tx: mpsc::UnboundedSender<Update>,
-    action_rx: mpsc::UnboundedReceiver<(u64, Action)>,
+    action_rx: mpsc::UnboundedReceiver<(Daemon, Action)>,
 ) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -461,10 +461,10 @@ fn main() {
         let (state_tx, mut state_rx) = mpsc::unbounded_channel();
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         spawn_dbus_worker(state_tx, action_rx);
-        let daemon = Rc::new(Cell::new(0));
+        let daemon = Rc::new(RefCell::new(None));
         let shown = daemon.clone();
         let send = move |action| {
-            let _ = action_tx.send((shown.get(), action));
+            let _ = action_tx.send((shown.borrow().clone(), action));
         };
 
         let syncing_switches = Rc::new(RefCell::new(false));

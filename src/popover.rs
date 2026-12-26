@@ -2,10 +2,13 @@
 
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use zbus::fdo::DBusProxy;
+use zbus::names::OwnedUniqueName;
 use zbus::{Connection, Proxy};
 
 use crate::client;
 use crate::protocol::{HalfBattery, KeyboardState};
+use crate::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 pub struct HalfView {
     pub fraction: f64,
@@ -150,10 +153,13 @@ impl Action {
     }
 }
 
+/// The bus name of one running daemon process, which no later process gets.
+pub type Daemon = Option<OwnedUniqueName>;
+
 #[derive(Clone, Default)]
 pub struct Update {
-    /// Counts the daemons seen so far. Send it back with each action.
-    pub daemon: u64,
+    /// Where `state` comes from. Actions go back to this daemon only.
+    pub daemon: Daemon,
     pub state: Option<KeyboardState>,
     pub warning: Option<&'static str>,
 }
@@ -161,38 +167,44 @@ pub struct Update {
 pub async fn run_worker(
     bus: &Connection,
     states: UnboundedSender<Update>,
-    mut actions: UnboundedReceiver<(u64, Action)>,
+    mut actions: UnboundedReceiver<(Daemon, Action)>,
 ) -> zbus::Result<()> {
-    let proxy = client::proxy(bus).await?;
-    let mut owners = proxy.receive_owner_changed().await?;
-    let mut daemon = 0;
+    let dbus = DBusProxy::new(bus).await?;
+    let mut owners = dbus
+        .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
+        .await?;
+    let mut daemon = dbus.get_name_owner(BUS_NAME.try_into()?).await.ok();
     // Drop outstanding calls and buffered signals with their owner. A newly
     // started daemon may have published its first state before we noticed it.
     loop {
         tokio::select! {
             biased;
             _ = states.closed() => return Ok(()),
-            owner = owners.next() => {
-                if owner.is_none() {
-                    return Ok(());
-                }
-                daemon += 1;
+            change = owners.next() => {
+                let Some(change) = change else { return Ok(()) };
+                let owner = change.args()?.new_owner().as_ref().map(|name| name.to_owned());
+                daemon = owner.map(Into::into);
             }
-            result = follow_daemon(&proxy, daemon, &states, &mut actions) => return result,
+            result = follow_daemon(bus, &daemon, &states, &mut actions) => return result,
         }
     }
 }
 
 async fn follow_daemon(
-    proxy: &Proxy<'_>,
-    daemon: u64,
+    bus: &Connection,
+    daemon: &Daemon,
     states: &UnboundedSender<Update>,
-    actions: &mut UnboundedReceiver<(u64, Action)>,
+    actions: &mut UnboundedReceiver<(Daemon, Action)>,
 ) -> zbus::Result<()> {
+    let Some(name) = daemon else {
+        let _ = states.send(Update::default());
+        return std::future::pending().await;
+    };
+    let proxy = &Proxy::new(bus, name.as_ref(), OBJ_PATH, IFACE_NAME).await?;
     // Subscribe to StateChanged signals before requesting the initial snapshot.
     let mut changes = proxy.receive_signal("StateChanged").await?;
     let mut current = Update {
-        daemon,
+        daemon: daemon.clone(),
         state: snapshot(proxy).await,
         warning: None,
     };
@@ -206,7 +218,7 @@ async fn follow_daemon(
         let action = loop {
             let (shown, action) = rx.recv().await?;
             // The previous daemon may have shown another keyboard.
-            if shown == daemon {
+            if shown == *daemon {
                 break action;
             }
         };
