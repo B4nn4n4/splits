@@ -82,3 +82,21 @@ pub fn stall(file: &Path) {
     // SAFETY: `path` is a NUL-terminated string that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 }
+
+/// Answer the read that waits for a stalled `file`.
+pub async fn answer(file: &Path, value: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut pipe = None;
+    super::eventually("a reader", std::time::Duration::from_secs(3), async || {
+        // Opening without a reader fails instead of blocking.
+        pipe = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(file)
+            .ok();
+        pipe.is_some()
+    })
+    .await;
+    pipe.unwrap().write_all(value.as_bytes()).unwrap();
+}

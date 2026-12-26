@@ -5,6 +5,7 @@ use tokio::time::{Instant, error::Elapsed, timeout};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use crate::client::timed_out;
 use crate::protocol::{
     BAS_BLS_UUID, BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID,
     SPLIT_BATTERY_PEER_UUID, ZMK_STUDIO_SERVICE_UUID, HalfBattery, HatsuChargerState,
@@ -184,8 +185,13 @@ impl<T: Into<String>> From<T> for CommandError {
 
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Failed(message) | Self::Unconfirmed(message)) = self;
-        f.write_str(message)
+        match self {
+            Self::Failed(message) => f.write_str(message),
+            Self::Unconfirmed(message) => write!(
+                f,
+                "{message}. The keyboard may still have applied the command."
+            ),
+        }
     }
 }
 
@@ -266,11 +272,11 @@ impl BluezBackend {
             proxy.call::<_, _, ()>("WriteValue", &(payload, opts)).await
         })
         .await
-        .map_err(|_| {
-            let message = "BlueZ write timed out. The keyboard may have applied the command.";
-            CommandError::Unconfirmed(message.into())
-        })?
-        .map_err(|e| e.to_string().into())
+        .map_err(|_| CommandError::Unconfirmed("BlueZ write timed out".into()))?
+        .map_err(|e| match timed_out(&e) {
+            true => CommandError::Unconfirmed(e.to_string()),
+            false => CommandError::Failed(e.to_string()),
+        })
     }
 
     async fn selected_device(

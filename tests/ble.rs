@@ -447,6 +447,20 @@ async fn a_write_timeout_reports_an_uncertain_result_and_never_retries() {
 }
 
 #[tokio::test]
+async fn a_write_without_a_reply_is_uncertain_too() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let ctrl = hatsu_control(&bluez).await;
+    ctrl.set_write(Reply::Hang);
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let stop = tokio::spawn(async move { backend.stop_charging().await });
+    common::eventually("the write", GUARD, async || ctrl.writes() == [b"stop"]).await;
+    bluez.connection.close().await.unwrap();
+    let err = timeout(GUARD, stop).await.unwrap().unwrap().unwrap_err();
+    assert!(matches!(err, CommandError::Unconfirmed(_)), "{err}");
+}
+
+#[tokio::test]
 async fn limit_checks_saved_policy_effective_bit_and_storage_error() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;

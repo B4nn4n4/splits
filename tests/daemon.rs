@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::bluez::{Attribute, FakeBluez, FakeDevice, Reply};
-use common::usb::{UsbFixture, stall, supply};
+use common::usb::{UsbFixture, answer, stall, supply};
 use common::{PrivateBus, TempDir, desktop, eventually};
 use futures_util::StreamExt;
 use splits::daemon::{self, DaemonConfig};
@@ -746,7 +746,8 @@ async fn ctrl_c_during_initial_poll_shuts_down_cleanly() {
     let stub = bin.join("splits-ui");
     fs::write(&stub, "#!/bin/sh\necho open >> opened\n").unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = tokio::process::Command::new(exe)
+    let mut command = tokio::process::Command::new(exe);
+    command
         .current_dir(bin)
         .stdout(std::process::Stdio::null())
         .env("PATH", bin)
@@ -754,9 +755,18 @@ async fn ctrl_c_during_initial_poll_shuts_down_cleanly() {
         .env("SPLITS_TEST_SESSION", f.session.address())
         .env("SPLITS_TEST_SYSTEM", f.system.address())
         .env("SPLITS_TEST_USB", usb.dir.path())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    let mut child = None;
+    eventually("daemon process", LIMIT, async || {
+        // A process that another test starts can briefly hold the copy open for writing.
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}
+            other => child = Some(other.unwrap()),
+        }
+        child.is_some()
+    })
+    .await;
+    let mut child = child.unwrap();
     eventually("child's blocked initial read", LIMIT, async || {
         level.reads() > 0
     })
@@ -834,12 +844,16 @@ async fn stalled_usb_does_not_hold_back_bluetooth_and_recovers() {
     .unwrap();
     assert_eq!(decode(reply).left.level, Some(59));
 
-    // Answer the pending read, then let the next poll use USB again.
-    std::fs::write(&capacity, "60\n").unwrap();
+    // The scan is still stuck. Later polls neither wait for it nor use its old reading.
+    let reply = timeout(Duration::from_secs(2), refresh(&api)).await;
+    assert_eq!(reply.expect("waited for USB again").left.level, Some(59));
+    answer(&capacity, "60\n").await;
     std::fs::remove_file(&capacity).unwrap();
     std::fs::write(&capacity, "61\n").unwrap();
     eventually("USB level", LIMIT, async || {
-        refresh(&api).await.left.level == Some(61)
+        let level = refresh(&api).await.left.level;
+        assert_ne!(level, Some(60), "used an expired USB reading");
+        level == Some(61)
     })
     .await;
 }

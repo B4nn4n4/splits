@@ -472,3 +472,23 @@ async fn status_reads_the_keyboard_itself_if_the_daemon_does_not_answer() {
         .unwrap();
     assert_eq!(json_value(&state)["left"]["level"], 57);
 }
+
+#[tokio::test]
+async fn a_direct_command_without_a_reply_warns_of_possible_success() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:02").await;
+    let control = device
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    control.set_write(Reply::Hang);
+    let (out, ()) = tokio::join!(run(&bus, &["do", "stop-charging"]), async {
+        eventually("the write", LIMIT, async || !control.writes().is_empty()).await;
+        bluez.connection.clone().close().await.unwrap();
+    });
+    let error = failure(out);
+    assert!(
+        error.ends_with("The keyboard may still have applied the command.\n"),
+        "{error}"
+    );
+}

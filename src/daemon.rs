@@ -181,34 +181,25 @@ impl DaemonCore {
         &self,
         running: &mut Option<oneshot::Receiver<Vec<KeyboardState>>>,
     ) -> Vec<KeyboardState> {
-        // Drop a late result. It can be as old as the previous poll.
-        if running
-            .as_mut()
-            .is_some_and(|scan| scan.try_recv() != Err(TryRecvError::Empty))
+        // An expired scan is out of date whenever it ends. Only make sure it is over.
+        if let Some(expired) = running
+            && expired.try_recv() == Err(TryRecvError::Empty)
         {
+            return Vec::new();
+        }
+        let (done, scan) = oneshot::channel();
+        let filter = self.name_filter.clone();
+        let roots = self.usb_roots.clone();
+        // The runtime would wait for a blocking task when the daemon exits.
+        std::thread::spawn(move || {
+            let found = scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, &filter);
+            let _ = done.send(found);
+        });
+        let found = timeout(USB_TIMEOUT, running.insert(scan)).await;
+        if found.is_ok() {
             *running = None;
         }
-        let scan = running.get_or_insert_with(|| {
-            let (done, scan) = oneshot::channel();
-            let filter = self.name_filter.clone();
-            let roots = self.usb_roots.clone();
-            // The runtime would wait for a blocking task when the daemon exits.
-            std::thread::spawn(move || {
-                let _ = done.send(scan_usb_keyboards_in(
-                    &roots.sys_hidraw,
-                    &roots.dev,
-                    &filter,
-                ));
-            });
-            scan
-        });
-        match timeout(USB_TIMEOUT, scan).await {
-            Ok(result) => {
-                *running = None;
-                result.unwrap_or_default()
-            }
-            Err(_) => Vec::new(),
-        }
+        found.ok().and_then(Result::ok).unwrap_or_default()
     }
 
     async fn read_keyboards(&self) -> Vec<Alert> {
@@ -340,7 +331,7 @@ impl DaemonCore {
 fn command_error(error: CommandError) -> zbus::fdo::Error {
     match error {
         CommandError::Failed(message) => zbus::fdo::Error::Failed(message),
-        CommandError::Unconfirmed(message) => zbus::fdo::Error::TimedOut(message),
+        CommandError::Unconfirmed(_) => zbus::fdo::Error::TimedOut(error.to_string()),
     }
 }
 
