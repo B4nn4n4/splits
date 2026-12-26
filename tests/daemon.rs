@@ -45,7 +45,7 @@ struct Fixture {
     system: PrivateBus,
     bluez: FakeBluez,
     config: DaemonConfig,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl Fixture {
@@ -57,7 +57,7 @@ impl Fixture {
             bluez: FakeBluez::start(&system).await,
             system,
             config: config(dir.empty_usb_roots()),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -623,4 +623,76 @@ async fn stuck_tray_watcher_does_not_block_commands_or_reregistration() {
         .unwrap();
     let mut replacement = desktop::watcher(&f.session, false).await;
     assert_eq!(replacement.next().await, name);
+}
+
+#[tokio::test]
+async fn ctrl_c_during_initial_poll_shuts_down_cleanly() {
+    // Deliver SIGINT only to a child running this one test, never to the test suite.
+    if let Ok(address) = std::env::var("SPLITS_TEST_SESSION") {
+        let session = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let system_address = std::env::var("SPLITS_TEST_SYSTEM").unwrap();
+        let system = zbus::connection::Builder::address(system_address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dir = TempDir::new();
+        let mut config = config(dir.empty_usb_roots());
+        config.enable_tray = true;
+        daemon::run(session, Some(system), config).await.unwrap();
+        return;
+    }
+    let f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Hang).await;
+    // Only the stub next to this copy of the test executable can be launched.
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let bin = f.dir.path();
+    let exe = bin.join("daemon-test");
+    let source = std::env::current_exe().unwrap();
+    if fs::hard_link(&source, &exe).is_err() {
+        fs::copy(source, &exe).unwrap();
+    }
+    let stub = bin.join("splits-ui");
+    fs::write(&stub, "#!/bin/sh\necho open >> opened\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = tokio::process::Command::new(exe)
+        .current_dir(bin)
+        .stdout(std::process::Stdio::null())
+        .env("PATH", bin)
+        .args(["--exact", "ctrl_c_during_initial_poll_shuts_down_cleanly"])
+        .env("SPLITS_TEST_SESSION", f.session.address())
+        .env("SPLITS_TEST_SYSTEM", f.system.address())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    eventually("child's blocked initial read", LIMIT, async || {
+        level.reads() > 0
+    })
+    .await;
+    let api = Proxy::new(&f.session.connect().await, BUS_NAME, OBJ_PATH, IFACE_NAME)
+        .await
+        .unwrap();
+    tray(&api)
+        .await
+        .call::<_, _, ()>("Activate", &(0, 0))
+        .await
+        .unwrap();
+    click(&menu(&api).await, splits::tray::MENU_ID_OPEN).await;
+    eventually("both popover commands", LIMIT, async || {
+        fs::read_to_string(bin.join("opened")).is_ok_and(|s| s.lines().count() == 2)
+    })
+    .await;
+    let pid = child.id().unwrap() as libc::pid_t;
+    // SAFETY: the target is our own unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let status = timeout(Duration::from_secs(1), child.wait())
+        .await
+        .expect("SIGINT ignored")
+        .unwrap();
+    assert!(status.success(), "daemon failed to handle SIGINT: {status}");
 }

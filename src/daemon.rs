@@ -513,21 +513,23 @@ pub async fn run(
         });
     }
 
-    core.poll_once(true).await;
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = tokio::time::sleep(config.poll_interval) => {
-                core.poll_once(false).await;
+    let poll = async {
+        core.poll_once(true).await;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(config.poll_interval) => {}
+                Some(()) = wake_rx.recv() => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    // Fold a burst of service discovery signals into this poll.
+                    let _ = wake_rx.try_recv();
+                }
             }
-            Some(()) = wake_rx.recv() => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                // Fold a burst of service discovery signals into this poll.
-                let _ = wake_rx.try_recv();
-                core.poll_once(false).await;
-            }
+            core.poll_once(false).await;
         }
+    };
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = poll => {}
     }
-
     Ok(())
 }
