@@ -237,24 +237,30 @@ impl BluezBackend {
 
         // BAS 1.0 battery levels
         let mut bas_readings = Vec::new();
-        for (idx, (char_path, cpf_path)) in dev.bas_level_chars.iter().enumerate() {
+        let mut use_cpf = dev.bas_level_chars.len() > 1
+            && dev.bas_level_chars.iter().all(|(_, cpf)| cpf.is_some());
+        for (char_path, cpf_path) in &dev.bas_level_chars {
             // A failed read still occupies its half's slot in descriptor order.
             let level = self
                 .read_gatt_value(char_path, GATT_CHAR_IFACE)
                 .await
                 .as_deref()
                 .and_then(decode_bas_level);
-            let mut order = idx as u16;
-            if let Some(cpf) = cpf_path {
-                if let Some(cpf_raw) = self.read_gatt_value(cpf, GATT_DESC_IFACE).await {
-                    if let Some(desc) = decode_cpf_description(&cpf_raw) {
-                        order = desc;
-                    }
-                }
-            }
+            let order = if use_cpf && let Some(cpf) = cpf_path {
+                self.read_gatt_value(cpf, GATT_DESC_IFACE)
+                    .await
+                    .as_deref()
+                    .and_then(decode_cpf_description)
+            } else {
+                None
+            };
+            use_cpf = order.is_some();
             bas_readings.push((order, level));
         }
-        bas_readings.sort_by_key(|(o, _)| *o);
+        // CPF descriptions and handle indices are unrelated. Use one order for all slots.
+        if use_cpf {
+            bas_readings.sort_by_key(|(order, _)| *order);
+        }
 
         let mut levels = bas_readings.into_iter().map(|(_, level)| level);
         if let Some(lvl) = levels.next().flatten().or(dev.battery_level_fallback) {
