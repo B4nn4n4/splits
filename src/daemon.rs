@@ -370,6 +370,27 @@ async fn watch_bluez(bus: Connection, wakeup: mpsc::Sender<()>) -> zbus::Result<
     Ok(())
 }
 
+async fn watch_tray(bus: Connection) -> zbus::Result<()> {
+    let Some(unique) = bus.unique_name() else {
+        return Ok(());
+    };
+    // Subscribe before registering so we also catch restarts during registration.
+    let dbus = zbus::fdo::DBusProxy::new(&bus).await?;
+    let mut owners = dbus
+        .receive_name_owner_changed_with_args(&[(0, SNW_BUS)])
+        .await?;
+    let register = || timeout(SESSION_TIMEOUT, register_tray_item(&bus, unique.as_str()));
+    let _ = register().await;
+
+    // Re-register if StatusNotifierWatcher restarts (e.g. Waybar reload)
+    while let Some(signal) = owners.next().await {
+        if signal.args().is_ok_and(|args| args.new_owner().is_some()) {
+            let _ = register().await;
+        }
+    }
+    Ok(())
+}
+
 /// Serve the D-Bus API and tray on `session_bus` and poll until Ctrl-C.
 ///
 /// `system_bus` is where BlueZ lives. Without it only USB keyboards are seen.
@@ -442,34 +463,8 @@ pub async fn run(
         tokio::spawn(watch_bluez(bus, wake_tx));
     }
 
-    core.poll_once(true).await;
-
     if enable_tray {
-        if let Some(unique) = session_bus.unique_name() {
-            let unique_str = unique.as_str().to_string();
-            let _ = register_tray_item(&session_bus, &unique_str).await;
-
-            // Re-register if StatusNotifierWatcher restarts (e.g. Waybar reload)
-            let bus_watch = session_bus.clone();
-            tokio::spawn(async move {
-                if let Ok(rule) = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface("org.freedesktop.DBus")
-                    .and_then(|b| b.member("NameOwnerChanged"))
-                    .map(|b| b.build())
-                {
-                    if let Ok(mut stream) = MessageStream::for_match_rule(rule, &bus_watch, None).await {
-                        while let Some(Ok(msg)) = stream.next().await {
-                            if let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>() {
-                                if name == SNW_BUS && !new.is_empty() {
-                                    let _ = register_tray_item(&bus_watch, &unique_str).await;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
+        tokio::spawn(watch_tray(session_bus.clone()));
     }
 
     // Handle tray commands
@@ -501,7 +496,8 @@ pub async fn run(
                         .interface::<_, StatusNotifierItem>(SNI_PATH)
                         .await
                     {
-                        let _ = StatusNotifierItem::new_icon(sni_ref.signal_emitter()).await;
+                        let icon = StatusNotifierItem::new_icon(sni_ref.signal_emitter());
+                        let _ = timeout(SESSION_TIMEOUT, icon).await;
                     }
                 } else if !pulse_flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     if let Ok(sni_ref) = bus_pulse
@@ -509,13 +505,15 @@ pub async fn run(
                         .interface::<_, StatusNotifierItem>(SNI_PATH)
                         .await
                     {
-                        let _ = StatusNotifierItem::new_icon(sni_ref.signal_emitter()).await;
+                        let icon = StatusNotifierItem::new_icon(sni_ref.signal_emitter());
+                        let _ = timeout(SESSION_TIMEOUT, icon).await;
                     }
                 }
             }
         });
     }
 
+    core.poll_once(true).await;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,

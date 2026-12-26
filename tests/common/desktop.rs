@@ -49,7 +49,7 @@ impl Notifications {
 }
 
 pub struct Service<T> {
-    _connection: Connection,
+    pub connection: Connection,
     pub calls: mpsc::UnboundedReceiver<T>,
 }
 
@@ -74,8 +74,35 @@ pub async fn notifications(bus: &PrivateBus, hang: bool) -> Service<Notification
         .request_name("org.freedesktop.Notifications")
         .await
         .unwrap();
-    Service {
-        _connection: connection,
-        calls,
+    Service { connection, calls }
+}
+
+struct Watcher {
+    tx: mpsc::UnboundedSender<String>,
+    hang: bool,
+}
+
+#[interface(name = "org.kde.StatusNotifierWatcher")]
+impl Watcher {
+    async fn register_status_notifier_item(&self, service: String) {
+        self.tx.send(service).unwrap();
+        if self.hang {
+            std::future::pending().await
+        }
     }
+}
+
+pub async fn watcher(bus: &PrivateBus, hang: bool) -> Service<String> {
+    let connection = bus.connect().await;
+    let (tx, calls) = mpsc::unbounded_channel();
+    connection
+        .object_server()
+        .at("/StatusNotifierWatcher", Watcher { tx, hang })
+        .await
+        .unwrap();
+    connection
+        .request_name("org.kde.StatusNotifierWatcher")
+        .await
+        .unwrap();
+    Service { connection, calls }
 }

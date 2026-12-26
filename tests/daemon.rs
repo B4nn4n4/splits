@@ -567,3 +567,60 @@ async fn elapsed_seconds_reach_clients_without_invalidating_the_menu() {
     assert!(new_rev > rev);
     assert_eq!((published, parent), (new_rev, 0));
 }
+
+#[tokio::test]
+async fn startup_serves_the_tray_and_cached_state_while_bluez_is_stuck() {
+    let mut f = Fixture::new().await;
+    f.config.enable_tray = true;
+    f.config.show_disconnected = true;
+    let (_, level) = f.zen(Reply::Hang).await;
+    let mut watcher = desktop::watcher(&f.session, false).await;
+    let api = f.start().await;
+    eventually("blocked initial read", LIMIT, async || level.reads() > 0).await;
+    let state = timeout(Duration::from_millis(500), get_state(&api))
+        .await
+        .unwrap();
+    assert!(!state.connected);
+    assert_eq!(state.updated_at, None);
+    let name = watcher.next().await;
+    let item = Proxy::new(
+        api.connection(),
+        name,
+        SNI_PATH,
+        "org.kde.StatusNotifierItem",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        item.get_property::<String>("Status").await.unwrap(),
+        "Active"
+    );
+    click(&menu(&api).await, MENU_ID_NOTIFICATIONS).await;
+    eventually("responsive tray", LIMIT, async || {
+        !get_state(&api).await.notifications_enabled
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stuck_tray_watcher_does_not_block_commands_or_reregistration() {
+    let mut f = Fixture::new().await;
+    f.config.enable_tray = true;
+    let mut stuck = desktop::watcher(&f.session, true).await;
+    let api = f.start().await;
+    let name = stuck.next().await;
+    click(&menu(&api).await, MENU_ID_NOTIFICATIONS).await;
+    eventually(
+        "tray command during registration",
+        Duration::from_millis(500),
+        async || !get_state(&api).await.notifications_enabled,
+    )
+    .await;
+    stuck
+        .connection
+        .release_name("org.kde.StatusNotifierWatcher")
+        .await
+        .unwrap();
+    let mut replacement = desktop::watcher(&f.session, false).await;
+    assert_eq!(replacement.next().await, name);
+}
