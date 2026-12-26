@@ -4,7 +4,7 @@
 //! every successful `ReadValue` first emits `PropertiesChanged` for `Value`.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 use zbus::{fdo, interface};
@@ -25,6 +25,7 @@ pub struct Attribute {
     pub path: String,
     uuid: String,
     read: Mutex<Reply>,
+    next_reads: Mutex<VecDeque<Reply>>,
     write: Mutex<Reply>,
     reads: AtomicUsize,
     writes: Mutex<Vec<Vec<u8>>>,
@@ -33,6 +34,11 @@ pub struct Attribute {
 impl Attribute {
     pub fn set_read(&self, reply: Reply) {
         *self.read.lock().unwrap() = reply;
+    }
+
+    /// Script consecutive ReadValue replies. The last one remains in effect.
+    pub fn queue_reads(&self, replies: impl IntoIterator<Item = Reply>) {
+        self.next_reads.lock().unwrap().extend(replies);
     }
 
     pub fn set_write(&self, reply: Reply) {
@@ -58,6 +64,9 @@ impl Attribute {
 
     async fn answer_read(&self) -> fdo::Result<Vec<u8>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(reply) = self.next_reads.lock().unwrap().pop_front() {
+            self.set_read(reply);
+        }
         let reply = self.read.lock().unwrap().clone();
         answer(reply).await
     }
@@ -316,6 +325,7 @@ fn attribute(path: String, uuid: &str, read: Reply) -> Arc<Attribute> {
         path,
         uuid: uuid.to_string(),
         read: Mutex::new(read),
+        next_reads: Mutex::default(),
         write: Mutex::new(Reply::Value(Vec::new())),
         reads: AtomicUsize::new(0),
         writes: Mutex::new(Vec::new()),

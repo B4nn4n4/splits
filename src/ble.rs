@@ -367,38 +367,66 @@ impl BluezBackend {
         Some(ks)
     }
 
+    async fn limit_status(
+        &self,
+        path: &str,
+        wait_for_save: bool,
+    ) -> Result<HatsuChargerState, String> {
+        let start = Instant::now();
+        let mut pending = false;
+        // The firmware can refuse a stale sample even on a healthy connection.
+        // Share one read timeout across retries and never retry the write.
+        for attempt in 0..15 {
+            if attempt != 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let Some(remaining) = self.call_timeout.checked_sub(start.elapsed()) else {
+                break;
+            };
+            let raw = self
+                .read_gatt_value(path, GATT_CHAR_IFACE, remaining)
+                .await
+                .map_err(|_| "BlueZ read timed out while checking the charging policy")?;
+            let Some(ctrl) = raw.as_deref().and_then(decode_hatsu_control) else {
+                continue;
+            };
+            match ctrl.limit80_pending {
+                None => return Err("Firmware does not support the 80% charging policy".into()),
+                Some(true) if !wait_for_save => {
+                    return Err("80% charging policy save already pending".into());
+                }
+                Some(true) => pending = true,
+                Some(false) => return Ok(ctrl),
+            }
+        }
+        if pending {
+            Err("80% charging policy save still pending".into())
+        } else {
+            Err("Could not read the 80% charging policy".into())
+        }
+    }
+
     pub async fn set_charge_limit(&self, policy: &str) -> Result<HatsuChargerState, String> {
         let payload = encode_hatsu_limit_command(policy)?;
         let path = self.control_path().await?;
+        self.limit_status(&path, false).await?;
         self.write_gatt_value(&path, &payload).await?;
 
+        // Until pending clears the status can still describe the previous save.
+        let ctrl = self.limit_status(&path, true).await?;
         let expected = policy.trim().to_ascii_lowercase();
-        for _ in 0..15 {
-            let raw = self
-                .read_gatt_value(&path, GATT_CHAR_IFACE, self.call_timeout)
-                .await
-                .map_err(|_| "BlueZ read timed out while verifying the charging policy")?;
-            if let Some(raw) = raw {
-                if let Some(ctrl) = decode_hatsu_control(&raw) {
-                    if ctrl.limit80_pending != Some(true) {
-                        let effective = match expected.as_str() {
-                            "on" => Some(true),
-                            "off" => Some(false),
-                            _ => ctrl.limit80_default,
-                        };
-                        if ctrl.limit80_save_error == Some(true)
-                            || ctrl.limit80_policy.as_deref() != Some(expected.as_str())
-                            || ctrl.limit80_effective != effective
-                        {
-                            return Err("Could not verify saved 80% charging policy".to_string());
-                        }
-                        return Ok(ctrl);
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        let effective = match expected.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => ctrl.limit80_default,
+        };
+        if ctrl.limit80_save_error == Some(true)
+            || ctrl.limit80_policy.as_deref() != Some(expected.as_str())
+            || ctrl.limit80_effective != effective
+        {
+            return Err("Could not verify saved 80% charging policy".to_string());
         }
-        Err("80% charging policy save still pending".to_string())
+        Ok(ctrl)
     }
 
     pub async fn stop_charging(&self) -> Result<(), String> {

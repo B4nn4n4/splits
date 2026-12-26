@@ -455,3 +455,81 @@ async fn limit_checks_saved_policy_effective_bit_and_storage_error() {
         [b"limit:\x00", b"limit:\x02", b"limit:\x01"]
     );
 }
+
+#[tokio::test]
+async fn old_firmware_supports_stop_but_never_gets_a_limit_write() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 20]))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    for len in [20, 21] {
+        ctrl.set_read(Reply::Value(vec![0; len]));
+        let err = backend.set_charge_limit("off").await.unwrap_err();
+        assert!(ctrl.writes().is_empty(), "{len}-byte firmware got a write");
+        assert!(err.contains("support"), "{err}");
+    }
+    backend.stop_charging().await.unwrap();
+    assert_eq!(ctrl.writes(), [b"stop"]);
+}
+
+#[tokio::test]
+async fn limit_does_not_interrupt_an_existing_save() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, limit_status(0x10))
+        .await;
+    ctrl.queue_reads([limit_status(0x10), limit_status(0x03)]);
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let err = backend.set_charge_limit("on").await.unwrap_err();
+    assert!(err.contains("pending"), "{err}");
+    assert!(ctrl.writes().is_empty());
+}
+
+#[tokio::test]
+async fn limit_retries_stale_samples_and_waits_for_flash_without_repeating_the_write() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
+        .await;
+    ctrl.queue_reads([
+        Reply::Error("Stale sample"),
+        limit_status(0x20), // an older storage error can be repaired by a new save
+        limit_status(0x30), // previous result is still visible while busy
+        Reply::Error("Stale sample"),
+        limit_status(0x03),
+    ]);
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let state = backend.set_charge_limit("on").await.unwrap();
+    assert_eq!(state.limit80_pending, Some(false));
+    assert_eq!(state.limit80_policy.as_deref(), Some("on"));
+    assert_eq!(ctrl.reads(), 5);
+    assert_eq!(ctrl.writes(), [b"limit:\x01"]);
+}
+
+#[tokio::test]
+async fn failed_limit_verification_does_not_claim_a_pending_save() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
+    ctrl.queue_reads([limit_status(0), Reply::Hang]);
+    let err = timeout(GUARD, backend.set_charge_limit("default"))
+        .await
+        .expect("verification hung")
+        .unwrap_err();
+    assert!(
+        err.contains("timed out") && !err.contains("pending"),
+        "{err}"
+    );
+    assert_eq!(ctrl.writes(), [b"limit:\x00"]);
+}
