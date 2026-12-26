@@ -171,9 +171,20 @@ async fn gatt_read_signals_do_not_trigger_more_reads() {
             Reply::Value(vec![4, 0, 0xad, 0x27, 1, 0, 0]),
         )
         .await;
+    // The client only needs descriptors to disambiguate multiple BAS instances.
+    let right = keyboard
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![61]))
+        .await;
+    keyboard
+        .descriptor(
+            &right,
+            CPF_DESCRIPTOR_UUID,
+            Reply::Value(vec![4, 0, 0xad, 0x27, 1, 1, 0]),
+        )
+        .await;
     let api = f.start().await;
     wait_for_level(&api, 42).await;
-    assert_eq!(refresh(&api).await.left.level, Some(42));
+    assert_eq!(refresh(&api).await.right.level, Some(61));
     // Allow two 500 ms wakeups, well short of the regular poll interval.
     sleep(Duration::from_millis(1300)).await;
     assert_eq!((level.reads(), descriptor.reads()), (2, 2));
