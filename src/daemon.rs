@@ -169,12 +169,15 @@ impl DaemonCore {
             drop(last);
             let json = serde_json::to_string(&new_state).unwrap_or_else(|_| "{}".to_string());
             self.emit_updates(&json, &new_state).await;
+        } else {
+            drop(last);
+        }
 
-            let alerts = self.notifier.lock().await.evaluate(&new_state);
-            for alert in alerts {
-                self.send_notification(alert.urgency, &alert.summary, &alert.body)
-                    .await;
-            }
+        // Alerts can become eligible even when the readings haven't changed.
+        let alerts = self.notifier.lock().await.evaluate(&new_state);
+        for alert in alerts {
+            self.send_notification(alert.urgency, &alert.summary, &alert.body)
+                .await;
         }
 
         new_state

@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/desktop.rs"]
+mod desktop;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -6,6 +8,7 @@ use std::time::Duration;
 
 use common::bluez::{Attribute, FakeBluez, FakeDevice, Reply};
 use common::{PrivateBus, TempDir, eventually};
+use futures_util::StreamExt;
 use splits::daemon::{self, DaemonConfig};
 use splits::icon::IconPalette;
 use splits::protocol::{
@@ -253,4 +256,42 @@ async fn notices_bluez_exit_and_return_without_device_signals() {
     .await;
     f.bluez.connection.request_name("org.bluez").await.unwrap();
     wait_for_level(&api, 55).await;
+}
+
+async fn next_state(changes: &mut zbus::proxy::SignalStream<'_>) -> KeyboardState {
+    let signal = timeout(LIMIT, changes.next()).await.unwrap().unwrap();
+    decode(signal.body().deserialize().unwrap())
+}
+
+#[tokio::test]
+async fn enabling_alerts_while_already_low_notifies_once() {
+    let mut f = Fixture::new().await;
+    f.config.notifications_enabled = false;
+    f.zen(Reply::Value(vec![9])).await;
+    let mut notifications = desktop::notifications(&f.session, false).await;
+    let api = f.start().await;
+    wait_for_level(&api, 9).await;
+    assert!(!get_state(&api).await.notifications_enabled);
+    assert!(notifications.calls.try_recv().is_err());
+
+    let mut changes = api.receive_signal("StateChanged").await.unwrap();
+    assert!(
+        api.call::<_, _, bool>("SetNotifications", &(true,))
+            .await
+            .unwrap()
+    );
+    assert!(next_state(&mut changes).await.notifications_enabled);
+    assert!(refresh(&api).await.notifications_enabled);
+    let alert = notifications.next().await;
+    assert!(alert.summary.contains("Left battery low (9%)"));
+    assert!(alert.body.contains("left"));
+    assert_eq!(alert.urgency, 2);
+
+    refresh(&api).await;
+    assert!(notifications.calls.try_recv().is_err());
+    assert!(
+        timeout(Duration::from_millis(100), changes.next())
+            .await
+            .is_err()
+    );
 }
