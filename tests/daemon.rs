@@ -707,3 +707,31 @@ async fn ctrl_c_during_initial_poll_shuts_down_cleanly() {
         .unwrap();
     assert!(status.success(), "daemon failed to handle SIGINT: {status}");
 }
+
+#[tokio::test]
+async fn refresh_recovers_after_a_stalled_bluez_read() {
+    let f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Value(vec![56])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 56).await;
+
+    level.set_read(Reply::Hang);
+    let other = api.clone();
+    let pending = tokio::spawn(async move { other.call::<_, _, String>("Refresh", &()).await });
+    eventually("blocked refresh", LIMIT, async || level.reads() >= 2).await;
+    let cached = timeout(Duration::from_millis(500), get_state(&api))
+        .await
+        .unwrap();
+    assert_eq!(cached.left.level, Some(56));
+
+    // The production BlueZ call timeout is five seconds. Never unblock that
+    // read in the fake. Only subsequent requests can get a response.
+    level.set_read(Reply::Value(vec![57]));
+    let reply = timeout(Duration::from_secs(8), pending)
+        .await
+        .expect("Refresh never recovered from the missing BlueZ reply")
+        .unwrap()
+        .unwrap();
+    assert_ne!(decode(reply).updated_at, cached.updated_at);
+    assert_eq!(refresh(&api).await.left.level, Some(57));
+}
