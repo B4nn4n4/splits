@@ -77,7 +77,8 @@ pub fn discover_zmk_ble_devices(
             let address = val_str(props, "Address");
             let batt_pct = ifaces
                 .get(BATTERY_IFACE)
-                .and_then(|p| val_u8(p, "Percentage"));
+                .and_then(|p| val_u8(p, "Percentage"))
+                .filter(|&level| level <= 100);
             devices.insert(
                 path.clone(),
                 BleDeviceHandles {

@@ -224,6 +224,19 @@ async fn incomplete_descriptors_use_handle_order_for_both_halves() {
 }
 
 #[tokio::test]
+async fn invalid_bluez_percentage_is_not_reported_as_a_battery_level() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Zen", "AA:BB:CC:DD:EE:01").await;
+    keyboard.service(ZMK_STUDIO_SERVICE_UUID).await;
+    keyboard.battery(255).await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.lowest_level, None);
+    assert!(!state.left.available);
+}
+
+#[tokio::test]
 async fn invalid_first_level_does_not_move_the_second_to_the_left() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
