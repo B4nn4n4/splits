@@ -467,3 +467,102 @@ async fn about_to_show_group_rejects_an_entirely_stale_batch() {
         .await;
     assert!(matches!(result, Err(zbus::Error::MethodError(..))));
 }
+
+struct Watcher {
+    requests: mpsc::UnboundedSender<String>,
+    hang: bool,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl Watcher {
+    async fn register_status_notifier_item(&self, service: String) {
+        self.requests.send(service).unwrap();
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn watcher(host: &Connection, hang: bool) -> mpsc::UnboundedReceiver<String> {
+    let (requests, rx) = mpsc::unbounded_channel();
+    host.object_server()
+        .at("/StatusNotifierWatcher", Watcher { requests, hang })
+        .await
+        .unwrap();
+    host.request_name("org.kde.StatusNotifierWatcher")
+        .await
+        .unwrap();
+    rx
+}
+
+#[tokio::test]
+async fn registration_reports_whether_the_watcher_acknowledged_the_service_name() {
+    let tray = Tray::new(charging(), false).await;
+    let service = tray.server.unique_name().unwrap().as_str();
+    assert!(!register_tray_item(&tray.server, service).await);
+    let mut requests = watcher(tray.sni.connection(), false).await;
+    assert!(register_tray_item(&tray.server, service).await);
+    assert_eq!(requests.try_recv().unwrap(), service);
+    assert!(requests.is_empty());
+}
+
+#[tokio::test]
+async fn registration_returns_false_when_the_watcher_never_replies() {
+    let tray = Tray::new(charging(), false).await;
+    let service = tray.server.unique_name().unwrap().as_str();
+    let mut requests = watcher(tray.sni.connection(), true).await;
+    let result = timeout(
+        Duration::from_secs(3),
+        register_tray_item(&tray.server, service),
+    )
+    .await
+    .expect("watcher registration never timed out");
+    assert!(!result);
+    assert_eq!(requests.try_recv().unwrap(), service);
+}
+
+#[tokio::test]
+async fn a_hung_watcher_cannot_block_daemon_tray_commands() {
+    use common::TempDir;
+    use splits::daemon::{self, DaemonConfig};
+
+    let bus = PrivateBus::start();
+    let host = bus.connect().await;
+    let mut requests = watcher(&host, true).await;
+    let session = bus.connect().await;
+    let dir = TempDir::new();
+    let config = DaemonConfig {
+        poll_interval: Duration::from_secs(60),
+        low_threshold: 20,
+        name_filter: String::new(),
+        enable_tray: true,
+        show_disconnected: true,
+        notifications_enabled: true,
+        icon_palette: Default::default(),
+        usb_roots: dir.empty_usb_roots(),
+        debug: false,
+    };
+    let daemon = tokio::spawn(async move {
+        daemon::run(session, None, config).await.unwrap();
+    });
+
+    let limit = Duration::from_secs(3);
+    let service = timeout(limit, requests.recv()).await.unwrap().unwrap();
+    let menu = Proxy::new(&host, service, "/MenuBar", "com.canonical.dbusmenu")
+        .await
+        .unwrap();
+    let mut updates = menu.receive_signal("LayoutUpdated").await.unwrap();
+    menu.call::<_, _, ()>("Event", &event(21, "clicked"))
+        .await
+        .unwrap();
+    timeout(limit, updates.next())
+        .await
+        .expect("daemon never handled the click")
+        .unwrap();
+    let checked: OwnedValue = menu
+        .call("GetProperty", &(21, "toggle-state"))
+        .await
+        .unwrap();
+    assert_eq!(i32::try_from(checked).unwrap(), 0);
+    daemon.abort();
+}

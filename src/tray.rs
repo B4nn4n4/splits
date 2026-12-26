@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, fdo, interface};
@@ -425,11 +427,11 @@ impl StatusNotifierItem {
 }
 
 pub async fn register_tray_item(session_bus: &Connection, service_name: &str) -> bool {
-    let Ok(proxy) = zbus::Proxy::new(session_bus, SNW_BUS, SNW_PATH, SNW_IFACE).await else {
-        return false;
+    let register = async {
+        let proxy = zbus::Proxy::new(session_bus, SNW_BUS, SNW_PATH, SNW_IFACE).await?;
+        proxy
+            .call::<_, _, ()>("RegisterStatusNotifierItem", &(service_name,))
+            .await
     };
-    proxy
-        .call::<_, _, ()>("RegisterStatusNotifierItem", &(service_name,))
-        .await
-        .is_ok()
+    matches!(timeout(Duration::from_secs(1), register).await, Ok(Ok(())))
 }
