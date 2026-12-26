@@ -149,3 +149,18 @@ fn missing_hidraw_and_bad_sysfs_data_do_not_invent_measurements() {
     assert_eq!(state.lowest_level, Some(57));
     assert!(!state.any_low && !state.any_charging);
 }
+
+#[test]
+fn unnamed_keyboards_require_an_empty_filter() {
+    let f = Fixture::new();
+    let usb = f.keyboard(1, "Hatsu");
+    f.interface(&usb, 1, 0);
+    let product = usb.join("product");
+    fs::remove_file(&product).unwrap();
+    assert!(f.scan("Hatsu").is_empty());
+    assert_eq!(f.scan("")[0].name.as_deref(), Some("ZMK Keyboard"));
+
+    fs::write(&product, " \n").unwrap();
+    assert!(f.scan("ZMK").is_empty());
+    assert_eq!(f.scan("")[0].name.as_deref(), Some("ZMK Keyboard"));
+}

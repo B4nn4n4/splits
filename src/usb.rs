@@ -83,7 +83,7 @@ fn find_usb_interface_info(hid_device_dir: &Path) -> Option<(String, u8, Option<
 
     let usb_dir = usb_dev_dir?;
     let iface = iface_num?;
-    let product = read_trimmed(&usb_dir.join("product"));
+    let product = read_trimmed(&usb_dir.join("product")).filter(|p| !p.is_empty());
     Some((usb_dir.to_string_lossy().to_string(), iface, product))
 }
 
@@ -136,7 +136,7 @@ pub fn scan_usb_keyboards_in(
         if !filter_lower.is_empty()
             && product
                 .as_deref()
-                .is_some_and(|p| !p.to_lowercase().contains(&filter_lower))
+                .is_none_or(|p| !p.to_lowercase().contains(&filter_lower))
         {
             continue;
         }
