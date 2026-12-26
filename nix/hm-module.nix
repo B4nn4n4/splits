@@ -7,6 +7,9 @@
 let
   cfg = config.services.splits;
   defaultPackage = pkgs.callPackage ../. { };
+  # ExecStart is parsed by systemd. Quote each argument and keep literal
+  # specifiers and environment variables in keyboard names intact.
+  escapeArg = arg: builtins.replaceStrings [ "%" "$" ] [ "%%" "$$" ] (builtins.toJSON arg);
   args = [
     "--poll-interval"
     (toString cfg.pollInterval)
@@ -94,7 +97,7 @@ in
       };
       Service = {
         Type = "simple";
-        ExecStart = "${lib.getExe' cfg.package "splitsd"} ${lib.escapeShellArgs args}";
+        ExecStart = "${lib.getExe' cfg.package "splitsd"} ${lib.concatMapStringsSep " " escapeArg args}";
         Restart = "on-failure";
         RestartSec = 3;
         NoNewPrivileges = true;
