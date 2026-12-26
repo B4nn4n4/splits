@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -501,12 +501,12 @@ fn main() {
         win.add_controller(key_ctrl);
 
         // Close when focus leaves the popover (click outside)
-        let had_focus = Rc::new(RefCell::new(false));
+        let had_focus = Rc::new(Cell::new(false));
         let had_focus_cb = had_focus.clone();
         win.connect_is_active_notify(move |w| {
             if w.is_active() {
-                *had_focus_cb.borrow_mut() = true;
-            } else if *had_focus_cb.borrow() {
+                had_focus_cb.set(true);
+            } else if had_focus_cb.get() {
                 w.close();
             }
         });
@@ -545,6 +545,9 @@ fn main() {
 
         let active_close = active_win_cb.clone();
         win.connect_close_request(move |_| {
+            // Closing a focused window also emits is-active=false. Do not
+            // ask GTK to remove the same window a second time.
+            had_focus.set(false);
             *active_close.borrow_mut() = None;
             glib::Propagation::Proceed
         });
