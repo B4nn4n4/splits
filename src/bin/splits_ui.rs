@@ -432,7 +432,8 @@ fn main() {
 
     app.connect_activate(move |app| {
         // Toggle behavior: if already open, close on second activation.
-        if let Some(win) = active_win_cb.borrow_mut().take() {
+        // Release the borrow before close() synchronously runs close-request.
+        if let Some(win) = active_win_cb.take() {
             win.close();
             return;
         }
