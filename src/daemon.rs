@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 use zbus::{Connection, MatchRule, MessageStream, interface};
@@ -304,6 +304,57 @@ impl SplitsApi {
     async fn state_changed(ctx: &SignalEmitter<'_>, payload: &str) -> zbus::Result<()>;
 }
 
+fn bluez_changed(msg: &zbus::Message) -> bool {
+    let header = msg.header();
+    match header.member().map(|m| m.as_str()) {
+        Some("InterfacesAdded" | "InterfacesRemoved") => true,
+        Some("PropertiesChanged") => {
+            // BlueZ also reports Value after every GATT read, including our own.
+            let body = msg.body();
+            let Ok((iface, changed, invalidated)) =
+                body.deserialize::<(&str, HashMap<&str, Value<'_>>, Vec<&str>)>()
+            else {
+                return false;
+            };
+            changed.keys().copied().chain(invalidated).any(|key| {
+                matches!(
+                    (iface, key),
+                    ("org.bluez.Device1", "Connected" | "ServicesResolved")
+                        | ("org.bluez.Battery1", "Percentage")
+                        | ("org.bluez.Adapter1", "Powered")
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+async fn watch_bluez(bus: Connection, wakeup: mpsc::Sender<()>) -> zbus::Result<()> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(BLUEZ_BUS)?
+        .build();
+    let mut signals = MessageStream::for_match_rule(rule, &bus, None).await?;
+    // A daemon restart need not emit InterfacesRemoved or InterfacesAdded.
+    let dbus = zbus::fdo::DBusProxy::new(&bus).await?;
+    let mut owners = dbus
+        .receive_name_owner_changed_with_args(&[(0, BLUEZ_BUS)])
+        .await?;
+    loop {
+        tokio::select! {
+            Some(Ok(msg)) = signals.next() => {
+                if !bluez_changed(&msg) {
+                    continue;
+                }
+            }
+            Some(_) = owners.next() => {}
+            _ = wakeup.closed() => break,
+        }
+        let _ = wakeup.try_send(());
+    }
+    Ok(())
+}
+
 /// Serve the D-Bus API and tray on `session_bus` and poll until Ctrl-C.
 ///
 /// `system_bus` is where BlueZ lives. Without it only USB keyboards are seen.
@@ -370,6 +421,12 @@ pub async fn run(
     session_bus.request_name(BUS_NAME).await?;
     if config.debug {
         eprintln!("splitsd: listening on {BUS_NAME} ({IFACE_NAME})");
+    }
+
+    // Watch BlueZ signals for immediate wakeup
+    let (wake_tx, mut wake_rx) = mpsc::channel(1);
+    if let Some(bus) = system_bus {
+        tokio::spawn(watch_bluez(bus, wake_tx));
     }
 
     core.poll_once(true).await;
@@ -446,40 +503,16 @@ pub async fn run(
         });
     }
 
-    // Watch BlueZ signals for immediate wakeup
-    let wakeup = Arc::new(Notify::new());
-    if let Some(sys_bus) = system_bus {
-        let wakeup_ble = wakeup.clone();
-        tokio::spawn(async move {
-            if let Ok(rule) = MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(BLUEZ_BUS)
-                .map(|b| b.build())
-            {
-                if let Ok(mut stream) = MessageStream::for_match_rule(rule, &sys_bus, None).await {
-                    while let Some(Ok(msg)) = stream.next().await {
-                        let header = msg.header();
-                        let member = header.member().map(|m| m.as_str());
-                        if matches!(
-                            member,
-                            Some("InterfacesAdded" | "InterfacesRemoved" | "PropertiesChanged")
-                        ) {
-                            wakeup_ble.notify_one();
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = tokio::time::sleep(config.poll_interval) => {
                 core.poll_once(false).await;
             }
-            _ = wakeup.notified() => {
+            Some(()) = wake_rx.recv() => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                // Fold a burst of service discovery signals into this poll.
+                let _ = wake_rx.try_recv();
                 core.poll_once(false).await;
             }
         }

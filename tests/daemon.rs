@@ -1,19 +1,27 @@
 mod common;
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use common::bluez::{FakeBluez, Reply};
+use common::bluez::{Attribute, FakeBluez, FakeDevice, Reply};
 use common::{PrivateBus, TempDir, eventually};
 use splits::daemon::{self, DaemonConfig};
 use splits::icon::IconPalette;
-use splits::protocol::{KeyboardState, ZMK_STUDIO_SERVICE_UUID};
+use splits::protocol::{
+    BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, KeyboardState, ZMK_STUDIO_SERVICE_UUID,
+};
 use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
-use zbus::Connection;
+use tokio::time::{sleep, timeout};
+use zbus::zvariant::Value;
+use zbus::{Connection, Proxy};
+
+const LIMIT: Duration = Duration::from_secs(3);
 
 fn config(usb_roots: UsbRoots) -> DaemonConfig {
     DaemonConfig {
-        poll_interval: Duration::from_millis(200),
+        poll_interval: Duration::from_secs(10),
         low_threshold: 20,
         name_filter: String::new(),
         enable_tray: false,
@@ -25,44 +33,224 @@ fn config(usb_roots: UsbRoots) -> DaemonConfig {
     }
 }
 
-async fn get_state(client: &Connection) -> Option<KeyboardState> {
-    let reply = client
-        .call_method(Some(BUS_NAME), OBJ_PATH, Some(IFACE_NAME), "GetState", &())
-        .await
-        .ok()?;
-    serde_json::from_str(&reply.body().deserialize::<String>().ok()?).ok()
+struct Fixture {
+    session: PrivateBus,
+    system: PrivateBus,
+    bluez: FakeBluez,
+    config: DaemonConfig,
+    _dir: TempDir,
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn publishes_the_keyboard_and_its_disconnect() {
-    let session = PrivateBus::start();
-    let system = PrivateBus::start();
-    let dir = TempDir::new();
-    let bluez = FakeBluez::start(&system).await;
-    let keyboard = bluez.device("Corneish Zen", "AA:BB:CC:DD:EE:01").await;
-    keyboard.service(ZMK_STUDIO_SERVICE_UUID).await;
-    keyboard
-        .characteristic(splits::protocol::BAS_LEVEL_UUID, Reply::Value(vec![42]))
+impl Fixture {
+    async fn new() -> Self {
+        let system = PrivateBus::start();
+        let dir = TempDir::new();
+        Self {
+            session: PrivateBus::start(),
+            bluez: FakeBluez::start(&system).await,
+            system,
+            config: config(dir.empty_usb_roots()),
+            _dir: dir,
+        }
+    }
+
+    async fn zen(&self, level: Reply) -> (FakeDevice, Arc<Attribute>) {
+        let keyboard = self.bluez.device("Corneish Zen", "AA:BB:CC:DD:EE:01").await;
+        keyboard.service(ZMK_STUDIO_SERVICE_UUID).await;
+        let level = keyboard.characteristic(BAS_LEVEL_UUID, level).await;
+        (keyboard, level)
+    }
+
+    async fn start(&self) -> Proxy<'static> {
+        let session = self.session.connect().await;
+        let system = self.system.connect().await;
+        let config = self.config.clone();
+        tokio::spawn(async move {
+            daemon::run(session, Some(system), config).await.unwrap();
+        });
+        let api = Proxy::new(
+            &self.session.connect().await,
+            BUS_NAME,
+            OBJ_PATH,
+            IFACE_NAME,
+        )
+        .await
+        .unwrap();
+        eventually("daemon API", LIMIT, async || {
+            api.call::<_, _, String>("GetState", &()).await.is_ok()
+        })
         .await;
+        api
+    }
+}
 
-    let (session_bus, system_bus) = (session.connect().await, system.connect().await);
-    let config = config(dir.empty_usb_roots());
-    let daemon = tokio::spawn(async move {
-        daemon::run(session_bus, Some(system_bus), config)
+fn decode(json: String) -> KeyboardState {
+    serde_json::from_str(&json).unwrap()
+}
+
+async fn get_state(api: &Proxy<'_>) -> KeyboardState {
+    decode(
+        timeout(LIMIT, api.call("GetState", &()))
             .await
-            .map_err(|err| err.to_string())
-    });
+            .unwrap()
+            .unwrap(),
+    )
+}
 
-    let client = session.connect().await;
-    let limit = Duration::from_secs(5);
-    eventually("left level 42", limit, async || {
-        get_state(&client).await.is_some_and(|s| s.left.level == Some(42))
+async fn refresh(api: &Proxy<'_>) -> KeyboardState {
+    decode(
+        timeout(LIMIT, api.call("Refresh", &()))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+}
+
+async fn wait_for_level(api: &Proxy<'_>, level: u8) {
+    eventually(&format!("left level {level}"), LIMIT, async || {
+        get_state(api).await.left.level == Some(level)
     })
     .await;
+}
+
+async fn property_change(
+    bus: &Connection,
+    path: &str,
+    interface: &str,
+    changed: HashMap<&str, Value<'_>>,
+    invalidated: &[&str],
+) {
+    bus.emit_signal(
+        None::<&str>,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &(interface, changed, invalidated),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn publishes_the_keyboard_and_its_disconnect() {
+    let f = Fixture::new().await;
+    let (keyboard, _) = f.zen(Reply::Value(vec![42])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 42).await;
     keyboard.set_connected(false).await;
-    eventually("disconnected", limit, async || {
-        get_state(&client).await.is_some_and(|s| !s.connected)
+    eventually("disconnected", LIMIT, async || {
+        !get_state(&api).await.connected
     })
     .await;
-    daemon.abort();
+    keyboard.set_connected(true).await;
+    wait_for_level(&api, 42).await;
+}
+
+#[tokio::test]
+async fn gatt_read_signals_do_not_trigger_more_reads() {
+    let f = Fixture::new().await;
+    let (keyboard, level) = f.zen(Reply::Value(vec![42])).await;
+    let descriptor = keyboard
+        .descriptor(
+            &level,
+            CPF_DESCRIPTOR_UUID,
+            Reply::Value(vec![4, 0, 0xad, 0x27, 1, 0, 0]),
+        )
+        .await;
+    let api = f.start().await;
+    wait_for_level(&api, 42).await;
+    assert_eq!(refresh(&api).await.left.level, Some(42));
+    // Allow two 500 ms wakeups, well short of the regular poll interval.
+    sleep(Duration::from_millis(1300)).await;
+    assert_eq!((level.reads(), descriptor.reads()), (2, 2));
+}
+
+#[tokio::test]
+async fn scan_updates_do_not_poll_the_keyboard() {
+    let f = Fixture::new().await;
+    let phone = f.bluez.device("Phone", "AA:BB:CC:DD:EE:03").await;
+    let (keyboard, level) = f.zen(Reply::Error("unavailable")).await;
+    keyboard.battery(52).await;
+    let api = f.start().await;
+    wait_for_level(&api, 52).await;
+    property_change(
+        &f.bluez.connection,
+        &phone.path,
+        "org.bluez.Device1",
+        HashMap::from([("RSSI", Value::from(-72i16))]),
+        &[],
+    )
+    .await;
+    sleep(Duration::from_millis(850)).await;
+    assert_eq!(level.reads(), 1);
+}
+
+#[tokio::test]
+async fn discovers_new_objects_and_repolls_on_relevant_property_changes() {
+    let f = Fixture::new().await;
+    let api = f.start().await;
+    assert!(!refresh(&api).await.connected);
+    let (keyboard, level) = f.zen(Reply::Value(vec![45])).await;
+    wait_for_level(&api, 45).await;
+    level.set_read(Reply::Value(vec![46]));
+    property_change(
+        &f.bluez.connection,
+        &keyboard.path,
+        "org.bluez.Device1",
+        HashMap::from([("ServicesResolved", Value::from(true))]),
+        &[],
+    )
+    .await;
+    wait_for_level(&api, 46).await;
+    level.set_read(Reply::Value(vec![47]));
+    property_change(
+        &f.bluez.connection,
+        &keyboard.path,
+        "org.bluez.Battery1",
+        HashMap::from([("Percentage", Value::from(47u8))]),
+        &[],
+    )
+    .await;
+    wait_for_level(&api, 47).await;
+    level.set_read(Reply::Value(vec![48]));
+    property_change(
+        &f.bluez.connection,
+        "/org/bluez/hci0",
+        "org.bluez.Adapter1",
+        HashMap::new(),
+        &["Powered"],
+    )
+    .await;
+    wait_for_level(&api, 48).await;
+    level.set_read(Reply::Value(vec![49]));
+    f.bluez
+        .connection
+        .emit_signal(
+            None::<&str>,
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "InterfacesRemoved",
+            &(
+                zbus::zvariant::ObjectPath::try_from(keyboard.path.as_str()).unwrap(),
+                ["org.bluez.Battery1"].as_slice(),
+            ),
+        )
+        .await
+        .unwrap();
+    wait_for_level(&api, 49).await;
+}
+
+#[tokio::test]
+async fn notices_bluez_exit_and_return_without_device_signals() {
+    let f = Fixture::new().await;
+    f.zen(Reply::Value(vec![55])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 55).await;
+    f.bluez.connection.release_name("org.bluez").await.unwrap();
+    eventually("BlueZ gone", LIMIT, async || {
+        !get_state(&api).await.connected
+    })
+    .await;
+    f.bluez.connection.request_name("org.bluez").await.unwrap();
+    wait_for_level(&api, 55).await;
 }
