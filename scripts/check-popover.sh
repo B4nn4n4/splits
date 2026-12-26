@@ -37,7 +37,9 @@ for ((i = 0; i < 200; i++)); do
             keyboard=$!
             export SPLITS_TEST_DISPLAY="$socket"
             export SPLITS_TEST_SCREENSHOT="${1:-}"
-            cargo test --locked --test popover -- --exact --ignored second_activation_closes_cleanly
+            cargo test --locked --test popover -- --exact --ignored second_activation_closes_cleanly \
+                | tee "$runtime/result"
+            grep -q "1 passed" "$runtime/result"
             kill -0 "$keyboard"
             exit
         fi

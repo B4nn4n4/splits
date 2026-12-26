@@ -15,6 +15,7 @@ use common::bluez::{Attribute, FakeBluez, FakeDevice, Reply};
 use common::{PrivateBus, eventually};
 use serde_json::{Value, json};
 use splits::protocol::{BAS_LEVEL_UUID, HATSU_CONTROL_UUID, SPLIT_BATTERY_PEER_UUID};
+use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -67,9 +68,15 @@ impl Desktop {
             daemon,
             _bluez: bluez,
         };
+        // `splits status` would read the keyboard itself until the daemon is there.
+        let bus = desktop.session.connect().await;
         eventually("splitsd shows the keyboard", LIMIT, async || {
-            let (code, stdout, _) = desktop.splits(&["status"]).await;
-            code == 0 && stdout.contains(r#""level":64"#) && stdout.contains(r#""ble""#)
+            bus.call_method(Some(BUS_NAME), OBJ_PATH, Some(IFACE_NAME), "GetState", &())
+                .await
+                .is_ok_and(|reply| {
+                    let state: String = reply.body().deserialize().unwrap();
+                    state.contains(r#""level":64"#)
+                })
         })
         .await;
         desktop
@@ -99,6 +106,8 @@ impl Desktop {
 fn command(programs: &Path, name: &str, session: &PrivateBus, system: &PrivateBus) -> Command {
     let mut command = Command::new(programs.join(name));
     command
+        // Without the caller's SPLITS_* settings.
+        .env_clear()
         .env("DBUS_SESSION_BUS_ADDRESS", session.address())
         .env("DBUS_SYSTEM_BUS_ADDRESS", system.address())
         .kill_on_drop(true);
