@@ -3,7 +3,154 @@ mod common;
 use common::PrivateBus;
 use common::bluez::{FakeBluez, Reply};
 use splits::ble::BluezBackend;
-use splits::protocol::{BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID};
+use splits::protocol::{
+    BAS_BLS_UUID, BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, SPLIT_BATTERY_PEER_UUID,
+    ZMK_STUDIO_SERVICE_UUID,
+};
+
+#[tokio::test]
+async fn a_single_battery_level_needs_a_matching_filter_or_another_zmk_hint() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Travel Board", "AA:BB:CC:DD:EE:01").await;
+    device.battery(12).await;
+    let client = bus.connect().await;
+    let filtered = BluezBackend::new(client.clone(), "aVeL".into());
+    assert!(filtered.poll().await.is_none());
+
+    let level = device
+        .characteristic(&BAS_LEVEL_UUID.to_uppercase(), Reply::Value(vec![73]))
+        .await;
+    let unfiltered = BluezBackend::new(client.clone(), String::new());
+    assert!(unfiltered.poll().await.is_none());
+    assert_eq!(level.reads(), 0);
+    assert_eq!(filtered.poll().await.unwrap().left.level, Some(73));
+
+    device
+        .service(&ZMK_STUDIO_SERVICE_UUID.to_uppercase())
+        .await;
+    level.set_read(Reply::Error("Not available"));
+    let state = unfiltered.poll().await.unwrap();
+    assert_eq!(state.left.level, Some(12));
+    assert!(state.any_low);
+    assert!(!state.right.available);
+    let other = BluezBackend::new(client, "Zen".into());
+    assert!(other.poll().await.is_none());
+    assert_eq!(level.reads(), 2);
+}
+
+#[tokio::test]
+async fn poll_selects_one_connected_keyboard_and_never_reads_disconnected_objects() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let client = bus.connect().await;
+    let backend = BluezBackend::new(client.clone(), String::new());
+    let zen = bluez.device("Zen", "AA:BB:CC:DD:EE:01").await;
+    let levels = [
+        zen.characteristic(BAS_LEVEL_UUID, Reply::Value(vec![60]))
+            .await,
+        zen.characteristic(BAS_LEVEL_UUID, Reply::Value(vec![70]))
+            .await,
+    ];
+    let board = bluez.device("Tractyl", "AA:BB:CC:DD:EE:02").await;
+    board.battery(48).await;
+    let bls = board
+        .characteristic(BAS_BLS_UUID, Reply::Value(vec![0, 35, 0]))
+        .await;
+    let relay = bluez.device("Tractyl BT", "AA:BB:CC:DD:EE:03").await;
+    let peer = relay
+        .characteristic(SPLIT_BATTERY_PEER_UUID, Reply::Value(vec![1, 1, 68, 1]))
+        .await;
+    let hatsu = bluez.device("Hatsu", "AA:BB:CC:DD:EE:04").await;
+    let ctrl = hatsu
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 20]))
+        .await;
+
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.ble_path.as_deref(), Some(hatsu.path.as_str()));
+    assert!(state.charger.supported);
+    assert_eq!(state.charger.limit80_policy, None);
+    assert!(!state.left.available && !state.right.available);
+    assert_eq!((levels[0].reads(), bls.reads(), peer.reads()), (0, 0, 0));
+
+    let filtered = BluezBackend::new(client, "tractyl".into());
+    let state = filtered.poll().await.unwrap();
+    assert_eq!(state.name.as_deref(), Some("Tractyl BT"));
+    assert_eq!(state.model.as_deref(), Some("Tractyl"));
+    assert!(!state.left.available);
+    assert_eq!(state.right.level, Some(68));
+    assert_eq!(state.right.power_source.as_deref(), Some("USB"));
+
+    hatsu.set_connected(false).await;
+    relay.set_connected(false).await;
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.left.level, Some(48));
+    assert_eq!(state.left.charging, Some(true));
+    assert!(!state.right.available);
+
+    board.set_connected(false).await;
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.model.as_deref(), Some("Corneish Zen"));
+    assert_eq!((state.left.level, state.right.level), (Some(60), Some(70)));
+    assert_eq!((ctrl.reads(), peer.reads(), bls.reads()), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn hatsu_uses_the_peer_relay_and_falls_back_to_independent_readings() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:01").await;
+    device
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![80]))
+        .await;
+    device
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![50]))
+        .await;
+    let bls = device
+        .characteristic(BAS_BLS_UUID, Reply::Value(vec![0, 81, 0]))
+        .await;
+    let peer = device
+        .characteristic(SPLIT_BATTERY_PEER_UUID, Reply::Value(vec![1, 1, 14, 3]))
+        .await;
+    let mut charging = vec![0; 22];
+    charging[0] = 5;
+    charging[19] = 1;
+    charging[20] = 0x84;
+    charging[21] = 0x03;
+    let ctrl = device
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(charging))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+
+    let state = backend.poll().await.unwrap();
+    assert!(state.connected);
+    assert_eq!(state.transport, "ble");
+    assert_eq!(state.model.as_deref(), Some("Hatsu"));
+    assert_eq!(state.left.charging, Some(false)); // BLS takes precedence
+    assert_eq!(state.right.level, Some(14));
+    assert_eq!(state.right.power_source.as_deref(), Some("Qi"));
+    assert_eq!(state.lowest_level, Some(14));
+    assert!(state.any_charging && !state.any_low);
+    assert!(state.charger.can_stop);
+    assert_eq!(state.charger.limit80_policy.as_deref(), Some("on"));
+
+    bls.set_read(Reply::Error("Unavailable"));
+    peer.set_read(Reply::Value(vec![1, 0, 0, 0])); // explicitly offline
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.left.charging, Some(true));
+    assert_eq!(state.left.power_source.as_deref(), Some("Qi"));
+    assert!(!state.right.available);
+    assert_eq!(state.lowest_level, Some(80));
+
+    ctrl.set_read(Reply::Error("Stale sample"));
+    peer.set_read(Reply::Error("Not authorized"));
+    let state = backend.poll().await.unwrap();
+    assert!(!state.charger.supported);
+    assert_eq!(state.left.charging, None);
+    assert_eq!((state.left.level, state.right.level), (Some(80), Some(50)));
+    assert_eq!(state.right.charging, None);
+    assert_eq!(ctrl.reads(), 3);
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn poll_reads_both_halves_in_descriptor_order() {
