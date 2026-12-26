@@ -28,7 +28,6 @@ impl NotificationTracker {
 
     pub fn evaluate(&mut self, state: &KeyboardState) -> Vec<Alert> {
         if !state.connected {
-            self.locked_notified = false;
             return Vec::new();
         }
 
@@ -75,7 +74,8 @@ impl NotificationTracker {
                     body: "Disconnect power and inspect the keyboard charger state.".to_string(),
                 });
             }
-        } else {
+        } else if state.charger.supported {
+            // A missed control read gives us no evidence that the lock cleared.
             self.locked_notified = false;
         }
 
@@ -149,6 +149,46 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].summary.contains("Right battery low (10%)"));
         assert_eq!(alerts[0].urgency, "critical");
+    }
+
+    #[test]
+    fn a_missed_control_read_does_not_repeat_a_lock_warning() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let state = low_and_locked();
+        assert_eq!(tracker.evaluate(&state).len(), 2);
+        let mut missed = state.clone();
+        missed.charger = HatsuChargerState::default();
+        for _ in 0..3 {
+            assert!(tracker.evaluate(&missed).is_empty());
+            assert!(tracker.evaluate(&state).is_empty());
+        }
+
+        let mut unlocked = state.clone();
+        unlocked.charger.mode = Some("armed".into());
+        unlocked.refresh_derived();
+        assert!(tracker.evaluate(&unlocked).is_empty());
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].summary.contains("charger locked"));
+    }
+
+    #[test]
+    fn missing_levels_and_sleep_do_not_rearm_alerts() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let state = low_and_locked();
+        assert_eq!(tracker.evaluate(&state).len(), 2);
+        let mut missed = state.clone();
+        missed.left.level = None;
+        assert!(tracker.evaluate(&missed).is_empty());
+        missed.left.available = false;
+        missed.left.level = Some(90);
+        assert!(tracker.evaluate(&missed).is_empty());
+        assert!(tracker.evaluate(&state).is_empty());
+
+        assert!(tracker.evaluate(&KeyboardState::default()).is_empty());
+        for _ in 0..3 {
+            assert!(tracker.evaluate(&state).is_empty());
+        }
     }
 
     #[test]
