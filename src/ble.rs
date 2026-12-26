@@ -236,14 +236,14 @@ impl BluezBackend {
         let mut right = HalfBattery::default();
 
         // BAS 1.0 battery levels
-        let mut bas_readings: Vec<(u16, u8)> = Vec::new();
+        let mut bas_readings = Vec::new();
         for (idx, (char_path, cpf_path)) in dev.bas_level_chars.iter().enumerate() {
-            let Some(raw) = self.read_gatt_value(char_path, GATT_CHAR_IFACE).await else {
-                continue;
-            };
-            let Some(level) = decode_bas_level(&raw) else {
-                continue;
-            };
+            // A failed read still occupies its half's slot in descriptor order.
+            let level = self
+                .read_gatt_value(char_path, GATT_CHAR_IFACE)
+                .await
+                .as_deref()
+                .and_then(decode_bas_level);
             let mut order = idx as u16;
             if let Some(cpf) = cpf_path {
                 if let Some(cpf_raw) = self.read_gatt_value(cpf, GATT_DESC_IFACE).await {
@@ -256,15 +256,8 @@ impl BluezBackend {
         }
         bas_readings.sort_by_key(|(o, _)| *o);
 
-        if let Some((_, lvl)) = bas_readings.first() {
-            left = HalfBattery {
-                available: true,
-                level: Some(*lvl),
-                charging: None,
-                power_source: None,
-                source: Some("ble".to_string()),
-            };
-        } else if let Some(lvl) = dev.battery_level_fallback {
+        let mut levels = bas_readings.into_iter().map(|(_, level)| level);
+        if let Some(lvl) = levels.next().flatten().or(dev.battery_level_fallback) {
             left = HalfBattery {
                 available: true,
                 level: Some(lvl),
@@ -274,10 +267,10 @@ impl BluezBackend {
             };
         }
 
-        if let Some((_, lvl)) = bas_readings.get(1) {
+        if let Some(lvl) = levels.next().flatten() {
             right = HalfBattery {
                 available: true,
-                level: Some(*lvl),
+                level: Some(lvl),
                 charging: None,
                 power_source: None,
                 source: Some("ble".to_string()),

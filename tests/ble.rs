@@ -178,17 +178,36 @@ async fn poll_reads_both_halves_in_descriptor_order() {
         )
         .await;
 
-    let state = BluezBackend::new(bus.connect().await, String::new())
-        .poll()
-        .await
-        .expect("the keyboard is connected");
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let state = backend.poll().await.expect("the keyboard is connected");
     assert_eq!(state.left.level, Some(84));
     assert_eq!(state.right.level, Some(61));
     assert_eq!(state.ble_address.as_deref(), Some("AA:BB:CC:DD:EE:01"));
 
+    left.set_read(Reply::Error("Read failed"));
+    let state = backend.poll().await.unwrap();
+    assert_eq!((state.left.level, state.right.level), (None, Some(61)));
+    assert!(!state.left.available);
+
     keyboard.set_connected(false).await;
-    let backend = BluezBackend::new(bus.connect().await, String::new());
     assert!(backend.poll().await.is_none());
+}
+
+#[tokio::test]
+async fn invalid_first_level_does_not_move_the_second_to_the_left() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Zen", "AA:BB:CC:DD:EE:01").await;
+    keyboard
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![255]))
+        .await;
+    keyboard
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![13]))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    let state = backend.poll().await.unwrap();
+    assert_eq!((state.left.level, state.right.level), (None, Some(13)));
+    assert!(state.any_low);
 }
 
 #[tokio::test(flavor = "multi_thread")]
