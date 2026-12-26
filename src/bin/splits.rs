@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::json;
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::Connection;
 
 use splits::ble::BluezBackend;
 use splits::cli::{Snapshot, daemon_get_state};
@@ -78,20 +78,18 @@ fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) {
 
 async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> {
     let bus = Connection::session().await.map_err(|e| e.to_string())?;
+    let proxy = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Queue changes from the daemon while the initial snapshot is in flight.
+    let mut stream = proxy
+        .receive_signal("StateChanged")
+        .await
+        .map_err(|e| e.to_string())?;
     let initial = daemon_get_state(&bus).await.map_err(|e| e.to_string())?;
     emit_line(&initial, waybar, show_disconnected);
 
-    let rule = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface(IFACE_NAME)
-        .and_then(|b| b.member("StateChanged"))
-        .map(|b| b.build())
-        .map_err(|e| e.to_string())?;
-    let mut stream = MessageStream::for_match_rule(rule, &bus, None)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    while let Some(Ok(msg)) = stream.next().await {
+    while let Some(msg) = stream.next().await {
         if let Ok(payload) = msg.body().deserialize::<String>() {
             emit_line(&payload, waybar, show_disconnected);
         }

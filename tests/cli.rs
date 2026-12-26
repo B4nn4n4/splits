@@ -1,7 +1,7 @@
 mod common;
 
 use std::fs;
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use common::bluez::{FakeBluez, Reply};
@@ -11,7 +11,8 @@ use splits::cli::Snapshot;
 use splits::protocol::{
     HATSU_CONTROL_UUID, HalfBattery, KeyboardState, USB_BATTERY_DESC_FRAGMENTS,
 };
-use splits::{BUS_NAME, OBJ_PATH};
+use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use zbus::Connection;
@@ -34,7 +35,10 @@ fn keyboard() -> String {
     serde_json::to_string(&state).unwrap()
 }
 
-struct FakeDaemon;
+enum FakeDaemon {
+    Ready,
+    ChangesDuringGet,
+}
 
 impl FakeDaemon {
     async fn serve(self, bus: &PrivateBus) -> Connection {
@@ -47,7 +51,10 @@ impl FakeDaemon {
 
 #[zbus::interface(name = "dev.b4nn4n4.Splits1")]
 impl FakeDaemon {
-    fn get_state(&self) -> String {
+    async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> String {
+        if matches!(self, Self::ChangesDuringGet) {
+            emit(conn, &disconnected()).await;
+        }
         keyboard()
     }
 
@@ -111,7 +118,7 @@ fn json_value(raw: &str) -> Value {
 #[tokio::test]
 async fn daemon_commands_print_one_line_and_forward_arguments() {
     let bus = PrivateBus::start();
-    let _daemon = FakeDaemon.serve(&bus).await;
+    let _daemon = FakeDaemon::Ready.serve(&bus).await;
     for args in [&["refresh"][..], &["do", "stop-charging"]] {
         assert_eq!(success(run(&bus, args).await), format!("{}\n", keyboard()));
     }
@@ -128,7 +135,7 @@ async fn daemon_commands_print_one_line_and_forward_arguments() {
 #[tokio::test]
 async fn bad_input_and_daemon_errors_go_to_stderr() {
     let bus = PrivateBus::start();
-    let _daemon = FakeDaemon.serve(&bus).await;
+    let _daemon = FakeDaemon::Ready.serve(&bus).await;
     for (args, message) in [
         (
             &["set", "notifications", "maybe"][..],
@@ -160,7 +167,7 @@ async fn bad_input_and_daemon_errors_go_to_stderr() {
 #[tokio::test]
 async fn status_and_waybar_prefer_the_daemon() {
     let bus = PrivateBus::start();
-    let _daemon = FakeDaemon.serve(&bus).await;
+    let _daemon = FakeDaemon::Ready.serve(&bus).await;
     let client = bus.connect().await;
     let dir = TempDir::new();
     let roots = dir.empty_usb_roots();
@@ -277,4 +284,53 @@ async fn without_a_daemon_only_hardware_commands_fall_back_to_bluez() {
         );
     }
     assert_eq!(control.writes(), [b"limit:\x01".to_vec(), b"stop".to_vec()]);
+}
+
+fn disconnected() -> String {
+    serde_json::to_string(&KeyboardState::default()).unwrap()
+}
+
+async fn emit(conn: &Connection, payload: &str) {
+    conn.emit_signal(
+        None::<&str>,
+        OBJ_PATH,
+        IFACE_NAME,
+        "StateChanged",
+        &(payload,),
+    )
+    .await
+    .unwrap();
+}
+
+async fn check_watch(args: &[&str], initial: String, changed: String) {
+    let bus = PrivateBus::start();
+    let daemon = FakeDaemon::ChangesDuringGet.serve(&bus).await;
+    let mut child = cli(&bus, args).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = async || {
+        timeout(LIMIT, lines.next_line())
+            .await
+            .expect("missing watch output")
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(next().await, initial);
+    assert_eq!(next().await, changed);
+    // A different process on the session bus cannot publish the keyboard state.
+    emit(&bus.connect().await, &disconnected()).await;
+    emit(&daemon, &keyboard()).await;
+    assert_eq!(next().await, initial);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn watch_includes_changes_during_get_state() {
+    check_watch(&["watch"], keyboard(), disconnected()).await;
+}
+
+#[tokio::test]
+async fn waybar_watch_includes_changes_during_get_state() {
+    check_watch(&["waybar", "--watch", "--show-disconnected"],
+        json!({"text":"󰌌 67%", "class":["connected","ble"], "percentage":67, "tooltip":"Hatsu (BLE)\nLeft: 67%"}).to_string(),
+        json!({"text":"󰌌", "class":["disconnected"], "tooltip":"ZMK keyboard: not connected"}).to_string()).await;
 }
