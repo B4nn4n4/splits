@@ -170,6 +170,7 @@ struct UiWidgets {
     notif_sub: Label,
     warning: Label,
     syncing_switches: Rc<RefCell<bool>>,
+    daemon: Rc<Cell<u64>>,
 }
 
 fn make_half_row(name: &str) -> (GtkBox, HalfRowWidgets) {
@@ -229,6 +230,7 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
 }
 
 fn apply_state(w: &UiWidgets, update: &Update) {
+    w.daemon.set(update.daemon);
     let st = update.state.as_ref();
     w.warning.set_text(update.warning.unwrap_or_default());
     w.warning.set_visible(update.warning.is_some());
@@ -254,7 +256,7 @@ fn apply_state(w: &UiWidgets, update: &Update) {
 
 fn spawn_dbus_worker(
     state_tx: mpsc::UnboundedSender<Update>,
-    action_rx: mpsc::UnboundedReceiver<Action>,
+    action_rx: mpsc::UnboundedReceiver<(u64, Action)>,
 ) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -459,30 +461,35 @@ fn main() {
         let (state_tx, mut state_rx) = mpsc::unbounded_channel();
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         spawn_dbus_worker(state_tx, action_rx);
+        let daemon = Rc::new(Cell::new(0));
+        let shown = daemon.clone();
+        let send = move |action| {
+            let _ = action_tx.send((shown.get(), action));
+        };
 
         let syncing_switches = Rc::new(RefCell::new(false));
         {
-            let tx = action_tx.clone();
+            let send = send.clone();
             let syncing = syncing_switches.clone();
             limit_switch.connect_state_set(move |_, active| {
                 if !*syncing.borrow() {
-                    let _ = tx.send(Action::SetLimit(active));
+                    send(Action::SetLimit(active));
                 }
                 glib::Propagation::Proceed
             });
         }
         {
-            let tx = action_tx.clone();
+            let send = send.clone();
             stop_btn.connect_clicked(move |_| {
-                let _ = tx.send(Action::StopCharging);
+                send(Action::StopCharging);
             });
         }
         {
-            let tx = action_tx.clone();
+            let send = send.clone();
             let syncing = syncing_switches.clone();
             notif_switch.connect_state_set(move |_, active| {
                 if !*syncing.borrow() {
-                    let _ = tx.send(Action::SetNotifications(active));
+                    send(Action::SetNotifications(active));
                 }
                 glib::Propagation::Proceed
             });
@@ -525,6 +532,7 @@ fn main() {
             notif_sub,
             warning,
             syncing_switches,
+            daemon,
         });
 
         let widgets_poll = widgets.clone();

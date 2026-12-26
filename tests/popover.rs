@@ -53,6 +53,8 @@ struct FakeDaemon {
     hang_on_write: bool,
     /// Answer Refresh with the state from before this notification.
     late_refresh: Option<Arc<Notify>>,
+    /// Never answer this many GetState calls.
+    lost_gets: Arc<AtomicUsize>,
 }
 
 impl FakeDaemon {
@@ -70,6 +72,12 @@ impl FakeDaemon {
 #[zbus::interface(name = "dev.b4nn4n4.Splits1")]
 impl FakeDaemon {
     async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> String {
+        let lost = self
+            .lost_gets
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if lost.is_ok() {
+            std::future::pending::<()>().await;
+        }
         if self.change_during_get {
             emit(conn, &KeyboardState::default()).await;
         }
@@ -113,6 +121,7 @@ impl FakeDaemon {
     }
 
     async fn stop_charging(&self, #[zbus(connection)] conn: &Connection) -> String {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         let mut state = keyboard();
         state.charger.can_stop = false;
         emit(conn, &state).await;
@@ -280,7 +289,9 @@ async fn emit(conn: &Connection, state: &KeyboardState) {
 }
 
 struct Worker {
-    actions: mpsc::UnboundedSender<Action>,
+    actions: mpsc::UnboundedSender<(u64, Action)>,
+    /// The daemon behind the last update, which is what a click refers to.
+    shown: u64,
     states: mpsc::UnboundedReceiver<Update>,
     task: tokio::task::JoinHandle<zbus::Result<()>>,
 }
@@ -296,6 +307,7 @@ impl Worker {
         let task = tokio::spawn(async move { run_worker(&conn, state_tx, action_rx).await });
         Self {
             actions,
+            shown: 0,
             states,
             task,
         }
@@ -310,10 +322,16 @@ impl Worker {
     }
 
     async fn receive(&mut self) -> Update {
-        timeout(LIMIT, self.states.recv())
+        let update = timeout(LIMIT, self.states.recv())
             .await
             .expect("missing popover update")
-            .expect("worker exited")
+            .expect("worker exited");
+        self.shown = update.daemon;
+        update
+    }
+
+    fn click(&self, action: Action) {
+        self.actions.send((self.shown, action)).unwrap();
     }
 }
 
@@ -328,17 +346,14 @@ async fn worker_refreshes_on_open_and_sends_each_action() {
     assert_eq!(daemon.refreshes.load(Ordering::SeqCst), 1);
 
     for (enabled, policy) in [(true, "on"), (false, "off")] {
-        worker.actions.send(Action::SetLimit(enabled)).unwrap();
+        worker.click(Action::SetLimit(enabled));
         let state = worker.next().await;
         assert_eq!(state.charger.limit80_policy.as_deref(), Some(policy));
         assert_eq!(view(Some(&state)).charger.unwrap().limit_active, enabled);
     }
-    worker.actions.send(Action::StopCharging).unwrap();
+    worker.click(Action::StopCharging);
     assert!(!view(Some(&worker.next().await)).charger.unwrap().can_stop);
-    worker
-        .actions
-        .send(Action::SetNotifications(false))
-        .unwrap();
+    worker.click(Action::SetNotifications(false));
     assert!(!view(Some(&worker.next().await)).notifications);
     emit(&server, &KeyboardState::default()).await;
     assert_eq!(view(Some(&worker.next().await)).subtitle, "DISCONNECTED");
@@ -371,7 +386,7 @@ async fn check_rejection(action: Action) {
     let mut worker = Worker::start(&bus).await;
     assert_eq!(worker.next().await, keyboard());
     assert_eq!(worker.next().await, keyboard());
-    worker.actions.send(action).unwrap();
+    worker.click(action);
     // GTK already moved the switch. It needs a new update even if the state didn't change.
     let actual = worker.next().await;
     let v = view(Some(&actual));
@@ -438,7 +453,7 @@ async fn a_slow_write_does_not_block_updates_and_reports_an_uncertain_result() {
     let mut worker = Worker::with_connection(conn);
     assert_eq!(worker.next().await, keyboard());
     assert_eq!(worker.next().await, keyboard());
-    worker.actions.send(Action::SetLimit(true)).unwrap();
+    worker.click(Action::SetLimit(true));
     eventually("write started", LIMIT, async || {
         daemon.writes.load(Ordering::SeqCst) != 0
     })
@@ -465,22 +480,25 @@ async fn a_replacement_daemon_does_not_get_clicks_meant_for_the_old_one() {
     let mut worker = Worker::start(&bus).await;
     worker.next().await;
     worker.next().await;
-    worker.actions.send(Action::SetLimit(true)).unwrap();
+    worker.click(Action::SetLimit(true));
     eventually("first write", LIMIT, async || {
         old.writes.load(Ordering::SeqCst) == 1
     })
     .await;
-    worker.actions.send(Action::SetLimit(false)).unwrap();
+    worker.click(Action::SetLimit(false));
     server.release_name(BUS_NAME).await.unwrap();
-    assert!(worker.update().await.is_none());
     let new = FakeDaemon::default();
     let _new_server = new.serve(&bus).await;
     eventually("Refresh from the replacement", LIMIT, async || {
         new.refreshes.load(Ordering::SeqCst) != 0
     })
     .await;
-    // A click made after the restart still works, and is the only one to arrive.
-    worker.actions.send(Action::SetLimit(true)).unwrap();
+    // The popover still shows the old daemon until it draws the next updates.
+    worker.click(Action::StopCharging);
+    while worker.update().await.is_some() {}
+    worker.next().await;
+    // A click on the new state works, and is the only one to arrive.
+    worker.click(Action::SetLimit(true));
     eventually("new click", LIMIT, async || {
         new.writes.load(Ordering::SeqCst) != 0
     })
@@ -504,14 +522,35 @@ async fn a_late_refresh_reply_does_not_undo_a_newer_change() {
         daemon.refreshes.load(Ordering::SeqCst) != 0
     })
     .await;
-    worker
-        .actions
-        .send(Action::SetNotifications(false))
-        .unwrap();
+    worker.click(Action::SetNotifications(false));
     assert!(!worker.next().await.notifications_enabled);
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(100)).await;
     emit(&server, &KeyboardState::default()).await;
     // Nothing from the late reply sits between the two changes.
     assert_eq!(worker.next().await, KeyboardState::default());
+}
+
+#[tokio::test]
+async fn worker_recovers_when_only_the_first_get_state_is_lost() {
+    let bus = PrivateBus::start();
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let _server = FakeDaemon {
+        lost_gets: Arc::new(AtomicUsize::new(1)),
+        // A real daemon signals nothing if a refresh finds no change.
+        late_refresh: Some(release),
+        ..Default::default()
+    }
+    .serve(&bus)
+    .await;
+    let conn = zbus::connection::Builder::address(bus.address())
+        .unwrap()
+        .method_timeout(Duration::from_millis(250))
+        .build()
+        .await
+        .unwrap();
+    let mut worker = Worker::with_connection(conn);
+    assert!(worker.update().await.is_none());
+    assert_eq!(worker.next().await, keyboard());
 }

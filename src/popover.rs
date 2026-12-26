@@ -152,6 +152,8 @@ impl Action {
 
 #[derive(Clone, Default)]
 pub struct Update {
+    /// Counts the daemons seen so far. Send it back with each action.
+    pub daemon: u64,
     pub state: Option<KeyboardState>,
     pub warning: Option<&'static str>,
 }
@@ -159,10 +161,11 @@ pub struct Update {
 pub async fn run_worker(
     bus: &Connection,
     states: UnboundedSender<Update>,
-    mut actions: UnboundedReceiver<Action>,
+    mut actions: UnboundedReceiver<(u64, Action)>,
 ) -> zbus::Result<()> {
     let proxy = client::proxy(bus).await?;
     let mut owners = proxy.receive_owner_changed().await?;
+    let mut daemon = 0;
     // Drop outstanding calls and buffered signals with their owner. A newly
     // started daemon may have published its first state before we noticed it.
     loop {
@@ -173,22 +176,23 @@ pub async fn run_worker(
                 if owner.is_none() {
                     return Ok(());
                 }
-                // The next daemon can show another keyboard. Forget clicks meant for this one.
-                while actions.try_recv().is_ok() {}
+                daemon += 1;
             }
-            result = follow_daemon(&proxy, &states, &mut actions) => return result,
+            result = follow_daemon(&proxy, daemon, &states, &mut actions) => return result,
         }
     }
 }
 
 async fn follow_daemon(
     proxy: &Proxy<'_>,
+    daemon: u64,
     states: &UnboundedSender<Update>,
-    actions: &mut UnboundedReceiver<Action>,
+    actions: &mut UnboundedReceiver<(u64, Action)>,
 ) -> zbus::Result<()> {
     // Subscribe to StateChanged signals before requesting the initial snapshot.
     let mut changes = proxy.receive_signal("StateChanged").await?;
     let mut current = Update {
+        daemon,
         state: snapshot(proxy).await,
         warning: None,
     };
@@ -199,7 +203,13 @@ async fn follow_daemon(
     // Handle UI actions serially, but keep listening to the daemon during a
     // slow write. Dropping this stream on an owner change also cancels the wait.
     let replies = futures_util::stream::unfold(actions, |rx| async move {
-        let action = rx.recv().await?;
+        let action = loop {
+            let (shown, action) = rx.recv().await?;
+            // The previous daemon may have shown another keyboard.
+            if shown == daemon {
+                break action;
+            }
+        };
         let hardware = !matches!(action, Action::SetNotifications(_));
         Some(((hardware, action.send(proxy).await), rx))
     });
@@ -233,7 +243,13 @@ async fn follow_daemon(
                     }
                 }
             }
-            _ = &mut refresh => continue,
+            Ok(_) = &mut refresh => {
+                if current.state.is_some() {
+                    continue;
+                }
+                // The first read got no answer, but now the daemon responds.
+                current.state = snapshot(proxy).await;
+            }
         }
         let _ = states.send(current.clone());
     }
