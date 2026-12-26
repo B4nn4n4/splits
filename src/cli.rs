@@ -55,14 +55,12 @@ async fn direct_poll(system: Option<Connection>, roots: &UsbRoots, filter: &str)
         Some(sys_bus) => BluezBackend::new(sys_bus, filter.to_string()).poll().await,
         None => None,
     };
-    let usb_state = scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, filter)
-        .into_iter()
-        .next();
+    let usb_list = scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, filter);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .ok();
-    merge_keyboard_states(ble_state, usb_state, true, 20, now)
+    merge_keyboard_states(ble_state, usb_list, true, 20, now)
 }
 
 /// A lost reply is not evidence that the daemon didn't receive a command.

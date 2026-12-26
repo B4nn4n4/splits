@@ -5,6 +5,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use common::bluez::{FakeBluez, Reply};
+use common::usb::{UsbFixture, supply};
 use common::{PrivateBus, TempDir, eventually};
 use serde_json::{Value, json};
 use splits::cli::Snapshot;
@@ -273,6 +274,29 @@ async fn without_a_daemon_queries_scan_only_fixture_devices_and_honor_the_filter
             .unwrap();
         assert_eq!(json_value(&line)["text"], expected);
     }
+}
+
+#[tokio::test]
+async fn without_a_daemon_usb_levels_come_from_the_keyboard_on_bluetooth() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:02").await;
+    keyboard
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    let usb = UsbFixture::new();
+    let zen = usb.interface(&usb.keyboard(1, "Corneish Zen"), 1, 0);
+    supply(&zen, "left", "92", "Discharging");
+    let hatsu = usb.interface(&usb.keyboard(2, "Hatsu Left"), 1, 1);
+    supply(&hatsu, "left", "27", "Charging");
+
+    let state = Snapshot::Status { pretty: false }
+        .read(None, async { Ok(bus.connect().await) }, &usb.roots, "")
+        .await
+        .unwrap();
+    let state = json_value(&state);
+    assert_eq!(state["transport"], "usb+ble");
+    assert_eq!(state["left"]["level"], 27);
 }
 
 #[tokio::test]
