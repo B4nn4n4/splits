@@ -17,7 +17,7 @@ pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
     notified: HashSet<Subject>,
-    /// The level of each half when it was last known to charge.
+    /// Halves that charge, with their last level.
     charging: HashMap<Subject, u8>,
 }
 
@@ -55,9 +55,9 @@ impl NotificationTracker {
             let charging = half
                 .charging
                 .unwrap_or_else(|| self.charging.get(&subject).is_some_and(|&l| level >= l));
-            if half.charging == Some(true) {
+            if charging {
                 self.charging.insert(subject.clone(), level);
-            } else if !charging {
+            } else {
                 self.charging.remove(&subject);
             }
             if charging || level > self.low_threshold.saturating_add(self.reset_margin) {
@@ -235,6 +235,18 @@ mod tests {
         state.left.level = Some(19);
         assert_eq!(tracker.evaluate(&state).len(), 1);
         assert!(tracker.evaluate(&state).is_empty());
+
+        // Charged from 5% while the computer slept, then used without a status.
+        state.left.charging = Some(true);
+        state.left.level = Some(5);
+        assert!(tracker.evaluate(&state).is_empty());
+        state.left.charging = None;
+        for level in [72, 71, 21] {
+            state.left.level = Some(level);
+            assert!(tracker.evaluate(&state).is_empty(), "{level}");
+        }
+        state.left.level = Some(20);
+        assert_eq!(tracker.evaluate(&state).len(), 1);
     }
 
     #[test]
