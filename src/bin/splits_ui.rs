@@ -16,6 +16,7 @@ use zbus::{Connection, MatchRule, MessageStream};
 
 use splits::icon::render_rgba_icon;
 use splits::protocol::KeyboardState;
+use splits::popover::{self, HalfView};
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 enum UiAction {
@@ -207,54 +208,23 @@ fn make_half_row(name: &str) -> (GtkBox, HalfRowWidgets) {
     (row, HalfRowWidgets { bar, pct, status })
 }
 
-fn apply_half(
-    widgets: &HalfRowWidgets,
-    available: bool,
-    level: Option<u8>,
-    charging: Option<bool>,
-    low_threshold: u8,
-    power_source: Option<&str>,
-) {
-    widgets.bar.remove_css_class("charging");
-    widgets.bar.remove_css_class("charging-qi");
-    widgets.bar.remove_css_class("low");
-    widgets.bar.remove_css_class("unavailable");
-    widgets.pct.remove_css_class("low");
-    widgets.status.remove_css_class("charging");
-    widgets.status.remove_css_class("charging-qi");
-
-    if !available || level.is_none() {
-        widgets.bar.set_fraction(0.0);
-        widgets.bar.add_css_class("unavailable");
-        widgets.pct.set_text("—");
-        widgets.status.set_text("Offline");
-        return;
+fn apply_half(widgets: &HalfRowWidgets, row: &HalfView) {
+    widgets.bar.set_fraction(row.fraction);
+    widgets.pct.set_text(&row.percentage);
+    widgets.status.set_text(&row.status);
+    for class in ["charging", "charging-qi", "low", "unavailable"] {
+        widgets.bar.remove_css_class(class);
+        widgets.pct.remove_css_class(class);
+        widgets.status.remove_css_class(class);
     }
-
-    let lvl = level.unwrap();
-    widgets.bar.set_fraction((lvl.min(100) as f64) / 100.0);
-    widgets.pct.set_text(&format!("{lvl}%"));
-
-    if charging == Some(true) {
-        if power_source == Some("Qi") {
-            widgets.bar.add_css_class("charging-qi");
-            widgets.status.add_css_class("charging-qi");
-            widgets.status.set_text("Qi");
-        } else {
-            widgets.bar.add_css_class("charging");
-            widgets.status.add_css_class("charging");
-            let text = match power_source {
-                Some(src) => format!("Charging · {src}"),
-                None => "Charging".to_string(),
-            };
-            widgets.status.set_text(&text);
-        }
-    } else if lvl <= low_threshold {
-        widgets.bar.add_css_class("low");
-        widgets.pct.add_css_class("low");
-        widgets.status.set_text("Low");
-    } else {
-        widgets.status.set_text("");
+    if let Some(class) = row.bar_class {
+        widgets.bar.add_css_class(class);
+    }
+    if let Some(class) = row.percentage_class {
+        widgets.pct.add_css_class(class);
+    }
+    if let Some(class) = row.status_class {
+        widgets.status.add_css_class(class);
     }
 }
 
@@ -267,68 +237,22 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
 
 fn apply_state(w: &UiWidgets, st: &KeyboardState) {
     update_header_icon(&w.icon_img, st);
-    if !st.connected {
-        w.title.set_text("ZMK Keyboard");
-        w.subtitle.set_text("DISCONNECTED");
-    } else {
-        let title = st
-            .model
-            .as_deref()
-            .or(st.name.as_deref())
-            .unwrap_or("ZMK Keyboard");
-        w.title.set_text(title);
+    let view = popover::view(st);
+    w.title.set_text(view.title);
+    w.subtitle.set_text(&view.subtitle);
+    apply_half(&w.left, &view.left);
+    apply_half(&w.right, &view.right);
 
-        let mut sub_parts = vec![st.transport.to_uppercase()];
-        if st.charger.supported {
-            if let Some(mode) = &st.charger.mode {
-                sub_parts.push(mode.to_uppercase());
-            }
-            if st.charger.limit80_capped == Some(true) {
-                sub_parts.push("80% CAP".to_string());
-            }
-        }
-        w.subtitle.set_text(&sub_parts.join(" · "));
-    }
-
-    apply_half(
-        &w.left,
-        st.connected && st.left.available,
-        st.left.level,
-        st.left.charging,
-        st.low_battery_threshold,
-        st.left
-            .power_source
-            .as_deref()
-            .or(st.charger.power_source.as_deref()),
-    );
-    apply_half(
-        &w.right,
-        st.connected && st.right.available,
-        st.right.level,
-        st.right.charging,
-        st.low_battery_threshold,
-        st.right.power_source.as_deref(),
-    );
-
-    w.charger_box.set_visible(st.connected && st.charger.supported);
+    w.charger_box.set_visible(view.charger.is_some());
     *w.syncing_switches.borrow_mut() = true;
-    if st.connected && st.charger.supported {
-        w.limit_switch
-            .set_active(st.charger.limit80_effective == Some(true));
-        if st.charger.limit80_capped == Some(true) {
-            w.limit_sub.set_text("Capped at 80% — replug to recharge");
-        } else if st.charger.limit80_pending == Some(true) {
-            w.limit_sub.set_text("Saving to keyboard flash…");
-        } else {
-            w.limit_sub.set_text("Stop USB & Qi charging at 80%");
-        }
-        w.stop_btn.set_visible(st.charger.can_stop);
+    if let Some(charger) = view.charger {
+        w.limit_switch.set_active(charger.limit_active);
+        w.limit_sub.set_text(charger.limit_subtitle);
+        w.stop_btn.set_visible(charger.can_stop);
     }
-
-    w.notif_switch.set_active(st.notifications_enabled);
+    w.notif_switch.set_active(view.notifications);
     *w.syncing_switches.borrow_mut() = false;
-    w.notif_sub
-        .set_text(&format!("Alert at or below {}%", st.low_battery_threshold));
+    w.notif_sub.set_text(&view.notification_subtitle);
 }
 
 fn spawn_dbus_worker(

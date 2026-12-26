@@ -4,6 +4,7 @@ pub mod client;
 pub mod daemon;
 pub mod icon;
 pub mod notify;
+pub mod popover;
 pub mod protocol;
 pub mod tray;
 pub mod usb;
