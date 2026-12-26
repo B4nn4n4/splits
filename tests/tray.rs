@@ -215,3 +215,67 @@ async fn layout_updated_revision_matches_the_new_layout() {
     assert_eq!(new, published);
     assert_eq!(ids(children), [1, 4, 12, 15, 20, 21, 22]);
 }
+
+#[tokio::test]
+async fn depth_zero_returns_only_the_parent() {
+    let tray = Tray::new(charging(), false).await;
+    let (_, (id, props, children)) = tray.layout(0, 0, &[]).await;
+    assert_eq!(id, 0);
+    assert_eq!(
+        <&str>::try_from(&props["children-display"]).unwrap(),
+        "submenu"
+    );
+    assert!(children.is_empty());
+}
+
+#[tokio::test]
+async fn child_layout_describes_that_item() {
+    let tray = Tray::new(charging(), false).await;
+    let (_, (id, props, children)) = tray.layout(MENU_ID_STOP_CHARGING, -1, &[]).await;
+    assert_eq!(id, MENU_ID_STOP_CHARGING);
+    assert_eq!(<&str>::try_from(&props["label"]).unwrap(), "Stop Charging");
+    assert!(!props.contains_key("children-display"));
+    assert!(children.is_empty());
+}
+
+#[tokio::test]
+async fn stale_items_cannot_serve_as_layout_parents() {
+    let tray = Tray::new(charging(), false).await;
+    tray.state.write().unwrap().charger.can_stop = false;
+    let result = tray
+        .menu
+        .call::<_, _, (u32, Item)>(
+            "GetLayout",
+            &(MENU_ID_STOP_CHARGING, -1, Vec::<String>::new()),
+        )
+        .await;
+    assert!(matches!(result, Err(zbus::Error::MethodError(..))));
+}
+
+#[tokio::test]
+async fn layout_filters_the_parent_and_each_child() {
+    let tray = Tray::new(charging(), false).await;
+    let (_, (_, props, children)) = tray.layout(0, 1, &["label", "unknown"]).await;
+    assert!(props.is_empty());
+    let labels: Vec<_> = children
+        .into_iter()
+        .map(|child| {
+            let (_, mut props, _) = Item::try_from(child).unwrap();
+            let label = props.remove("label").map(|v| String::try_from(v).unwrap());
+            assert!(props.is_empty());
+            label
+        })
+        .collect();
+    assert_eq!(
+        labels.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        [
+            Some("Open Splits"),
+            None,
+            Some("80% Charge Limit"),
+            Some("Stop Charging"),
+            None,
+            Some("Low Battery Alerts"),
+            Some("Refresh Now")
+        ]
+    );
+}

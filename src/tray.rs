@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
-use zbus::{Connection, interface};
+use zbus::{Connection, fdo, interface};
 
 use crate::icon::{ICON_SIZE, IconPalette, render_tray_icon};
 use crate::protocol::KeyboardState;
@@ -120,6 +120,19 @@ impl DBusMenu {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
     }
+
+    // The menu is flat. Keep the root first, followed by its children in display order.
+    fn items(&self, property_names: &[String]) -> Vec<MenuItem> {
+        let mut items = build_menu_items(&self.state.read().unwrap());
+        let root = HashMap::from([("children-display".to_string(), ov_str("submenu"))]);
+        items.insert(0, (MENU_ID_ROOT, root, Vec::new()));
+        if !property_names.is_empty() {
+            for (_, props, _) in &mut items {
+                props.retain(|name, _| property_names.contains(name));
+            }
+        }
+        items
+    }
 }
 
 #[interface(name = "com.canonical.dbusmenu")]
@@ -147,22 +160,20 @@ impl DBusMenu {
     fn get_layout(
         &self,
         parent_id: i32,
-        _recursion_depth: i32,
-        _property_names: Vec<String>,
-    ) -> (u32, MenuItem) {
+        recursion_depth: i32,
+        property_names: Vec<String>,
+    ) -> fdo::Result<(u32, MenuItem)> {
         let rev = self.revision.load(std::sync::atomic::Ordering::Relaxed);
-        let children: Vec<OwnedValue> = if parent_id == MENU_ID_ROOT {
-            let st = self.state.read().unwrap().clone();
-            build_menu_items(&st)
-                .into_iter()
+        let mut items = self.items(&property_names).into_iter();
+        let mut parent = items
+            .find(|(id, _, _)| *id == parent_id)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("Unknown menu item {parent_id}")))?;
+        if parent_id == MENU_ID_ROOT && recursion_depth != 0 {
+            parent.2 = items
                 .map(|item| OwnedValue::try_from(Value::from(item)).unwrap())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut root_props = HashMap::new();
-        root_props.insert("children-display".to_string(), ov_str("submenu"));
-        (rev, (parent_id, root_props, children))
+                .collect();
+        }
+        Ok((rev, parent))
     }
 
     fn get_group_properties(
