@@ -26,6 +26,8 @@
         }
       );
 
+      checks = forAllSystems (pkgs: import ./nix/checks.nix { inherit pkgs nixpkgs self; });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           nativeBuildInputs = [
