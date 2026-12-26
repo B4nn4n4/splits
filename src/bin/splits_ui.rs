@@ -227,8 +227,8 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
     img.set_paintable(Some(&tex));
 }
 
-fn apply_state(w: &UiWidgets, st: &KeyboardState) {
-    update_header_icon(&w.icon_img, st);
+fn apply_state(w: &UiWidgets, st: Option<&KeyboardState>) {
+    update_header_icon(&w.icon_img, st.unwrap_or(&KeyboardState::default()));
     let view = popover::view(st);
     w.title.set_text(view.title);
     w.subtitle.set_text(&view.subtitle);
@@ -242,13 +242,14 @@ fn apply_state(w: &UiWidgets, st: &KeyboardState) {
         w.limit_sub.set_text(charger.limit_subtitle);
         w.stop_btn.set_visible(charger.can_stop);
     }
+    w.notif_switch.set_sensitive(view.notifications_sensitive);
     w.notif_switch.set_active(view.notifications);
     *w.syncing_switches.borrow_mut() = false;
     w.notif_sub.set_text(&view.notification_subtitle);
 }
 
 fn spawn_dbus_worker(
-    state_tx: mpsc::UnboundedSender<KeyboardState>,
+    state_tx: mpsc::UnboundedSender<Option<KeyboardState>>,
     action_rx: mpsc::UnboundedReceiver<Action>,
 ) {
     std::thread::spawn(move || {
@@ -415,6 +416,7 @@ fn main() {
         notif_col.append(&notif_sub);
 
         let notif_switch = Switch::new();
+        notif_switch.set_sensitive(false);
         notif_switch.set_valign(Align::Center);
         notif_row.append(&notif_col);
         notif_row.append(&notif_switch);
@@ -519,7 +521,11 @@ fn main() {
                 return glib::ControlFlow::Break;
             }
             while let Ok(st) = state_rx.try_recv() {
-                apply_state(&widgets_poll, &st);
+                apply_state(&widgets_poll, st.as_ref());
+            }
+            if state_rx.is_closed() {
+                apply_state(&widgets_poll, None);
+                return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });

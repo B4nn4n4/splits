@@ -168,7 +168,7 @@ async fn second_activation_closes_cleanly() {
 fn view_distinguishes_charging_low_and_missing_halves() {
     let mut state = keyboard();
     state.low_battery_threshold = 12;
-    let v = view(&state);
+    let v = view(Some(&state));
     assert_eq!((v.left.fraction, v.left.percentage.as_str()), (0.53, "53%"));
     assert_eq!(v.left.status, "Charging · USB");
     assert_eq!(v.left.bar_class, Some("charging"));
@@ -182,7 +182,7 @@ fn view_distinguishes_charging_low_and_missing_halves() {
 
     state.left.power_source = Some("Qi".into());
     state.right.charging = Some(true);
-    let v = view(&state);
+    let v = view(Some(&state));
     assert_eq!(v.left.status, "Qi");
     assert_eq!(v.left.bar_class, Some("charging-qi"));
     assert_eq!(v.left.status_class, Some("charging-qi"));
@@ -191,7 +191,7 @@ fn view_distinguishes_charging_low_and_missing_halves() {
 
     state.left.available = false;
     state.right.level = None;
-    let v = view(&state);
+    let v = view(Some(&state));
     for row in [v.left, v.right] {
         assert_eq!(row.fraction, 0.0);
         assert_eq!(row.percentage, "—");
@@ -203,7 +203,7 @@ fn view_distinguishes_charging_low_and_missing_halves() {
 #[test]
 fn header_and_controls_reflect_the_effective_policy_and_connection() {
     let mut state = keyboard();
-    let v = view(&state);
+    let v = view(Some(&state));
     assert_eq!(v.title, "Hatsu");
     assert_eq!(v.subtitle, "BLE · CHARGING");
     let charger = v.charger.unwrap();
@@ -215,14 +215,14 @@ fn header_and_controls_reflect_the_effective_policy_and_connection() {
     state.charger.limit80_effective = Some(true);
     state.charger.limit80_pending = Some(true);
     state.charger.can_stop = false;
-    let v = view(&state);
+    let v = view(Some(&state));
     assert_eq!(v.title, "Angry Miao Hatsu");
     let charger = v.charger.unwrap();
     assert!(charger.limit_active);
     assert!(!charger.can_stop);
     assert_eq!(charger.limit_subtitle, "Saving to keyboard flash…");
     state.charger.limit80_capped = Some(true);
-    let v = view(&state);
+    let v = view(Some(&state));
     assert_eq!(v.subtitle, "BLE · CHARGING · 80% CAP");
     assert_eq!(
         v.charger.unwrap().limit_subtitle,
@@ -230,12 +230,12 @@ fn header_and_controls_reflect_the_effective_policy_and_connection() {
     );
 
     state.charger.supported = false;
-    assert_eq!(view(&state).subtitle, "BLE");
-    assert!(view(&state).charger.is_none());
+    assert_eq!(view(Some(&state)).subtitle, "BLE");
+    assert!(view(Some(&state)).charger.is_none());
     state.charger.supported = true;
     state.connected = false;
     state.notifications_enabled = false;
-    let v = view(&state);
+    let v = view(Some(&state));
     assert_eq!(v.title, "ZMK Keyboard");
     assert_eq!(v.subtitle, "DISCONNECTED");
     assert_eq!(v.left.status, "Offline");
@@ -258,7 +258,7 @@ async fn emit(conn: &Connection, state: &KeyboardState) {
 
 struct Worker {
     actions: mpsc::UnboundedSender<Action>,
-    states: mpsc::UnboundedReceiver<KeyboardState>,
+    states: mpsc::UnboundedReceiver<Option<KeyboardState>>,
     task: tokio::task::JoinHandle<zbus::Result<()>>,
 }
 
@@ -276,6 +276,10 @@ impl Worker {
     }
 
     async fn next(&mut self) -> KeyboardState {
+        self.update().await.expect("daemon unavailable")
+    }
+
+    async fn update(&mut self) -> Option<KeyboardState> {
         timeout(LIMIT, self.states.recv())
             .await
             .expect("missing popover update")
@@ -297,17 +301,17 @@ async fn worker_refreshes_on_open_and_sends_each_action() {
         worker.actions.send(Action::SetLimit(enabled)).unwrap();
         let state = worker.next().await;
         assert_eq!(state.charger.limit80_policy.as_deref(), Some(policy));
-        assert_eq!(view(&state).charger.unwrap().limit_active, enabled);
+        assert_eq!(view(Some(&state)).charger.unwrap().limit_active, enabled);
     }
     worker.actions.send(Action::StopCharging).unwrap();
-    assert!(!view(&worker.next().await).charger.unwrap().can_stop);
+    assert!(!view(Some(&worker.next().await)).charger.unwrap().can_stop);
     worker
         .actions
         .send(Action::SetNotifications(false))
         .unwrap();
-    assert!(!view(&worker.next().await).notifications);
+    assert!(!view(Some(&worker.next().await)).notifications);
     emit(&server, &KeyboardState::default()).await;
-    assert_eq!(view(&worker.next().await).subtitle, "DISCONNECTED");
+    assert_eq!(view(Some(&worker.next().await)).subtitle, "DISCONNECTED");
     drop(worker.actions);
     timeout(LIMIT, worker.task).await.unwrap().unwrap().unwrap();
 }
@@ -340,7 +344,7 @@ async fn check_rejection(action: Action) {
     worker.actions.send(action).unwrap();
     // GTK already moved the switch. It needs a new update even if the state didn't change.
     let actual = worker.next().await;
-    let v = view(&actual);
+    let v = view(Some(&actual));
     assert!(!v.charger.unwrap().limit_active);
     assert!(v.notifications);
 }
@@ -353,4 +357,36 @@ async fn rejected_limit_change_restores_the_effective_limit() {
 #[tokio::test]
 async fn rejected_alert_change_restores_the_notification_switch() {
     check_rejection(Action::SetNotifications(false)).await;
+}
+
+#[tokio::test]
+async fn worker_reports_an_absent_daemon_and_picks_up_late_start() {
+    let bus = PrivateBus::start();
+    let mut worker = Worker::start(&bus).await;
+    let state = worker.update().await;
+    assert!(state.is_none());
+    let offline = view(state.as_ref());
+    assert_eq!(offline.subtitle, "DAEMON UNAVAILABLE");
+    assert!(offline.charger.is_none());
+    assert!(!offline.notifications_sensitive);
+    let _daemon = FakeDaemon::default().serve(&bus).await;
+    assert_eq!(worker.next().await, keyboard());
+}
+
+#[tokio::test]
+async fn worker_reads_the_replacement_daemon_without_waiting_for_a_signal() {
+    let bus = PrivateBus::start();
+    let server = FakeDaemon::default().serve(&bus).await;
+    let mut worker = Worker::start(&bus).await;
+    assert_eq!(worker.next().await, keyboard());
+    assert_eq!(worker.next().await, keyboard());
+    server.release_name(BUS_NAME).await.unwrap();
+    assert!(worker.update().await.is_none());
+    let replacement = FakeDaemon::default();
+    let _next_server = replacement.serve(&bus).await;
+    assert_eq!(worker.next().await, keyboard());
+    eventually("replacement daemon received Refresh", LIMIT, async || {
+        replacement.refreshes.load(Ordering::SeqCst) != 0
+    })
+    .await;
 }

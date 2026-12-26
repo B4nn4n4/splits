@@ -68,17 +68,19 @@ pub struct View<'a> {
     pub right: HalfView,
     pub charger: Option<ChargerView>,
     pub notifications: bool,
+    pub notifications_sensitive: bool,
     pub notification_subtitle: String,
 }
 
-pub fn view(state: &KeyboardState) -> View<'_> {
+pub fn view(snapshot: Option<&KeyboardState>) -> View<'_> {
+    let title = snapshot
+        .filter(|s| s.connected)
+        .and_then(|s| s.model.as_deref().or(s.name.as_deref()))
+        .unwrap_or("ZMK Keyboard");
+    let offline = KeyboardState::default();
+    let state = snapshot.unwrap_or(&offline);
     let charger = &state.charger;
-    let (title, subtitle) = if state.connected {
-        let title = state
-            .model
-            .as_deref()
-            .or(state.name.as_deref())
-            .unwrap_or("ZMK Keyboard");
+    let subtitle = if state.connected {
         let mut parts = vec![state.transport.to_uppercase()];
         if charger.supported {
             if let Some(mode) = &charger.mode {
@@ -88,9 +90,11 @@ pub fn view(state: &KeyboardState) -> View<'_> {
                 parts.push("80% CAP".into());
             }
         }
-        (title, parts.join(" · "))
+        parts.join(" · ")
+    } else if snapshot.is_none() {
+        "DAEMON UNAVAILABLE".into()
     } else {
-        ("ZMK Keyboard", "DISCONNECTED".into())
+        "DISCONNECTED".into()
     };
     View {
         title,
@@ -116,8 +120,11 @@ pub fn view(state: &KeyboardState) -> View<'_> {
             },
             can_stop: charger.can_stop,
         }),
-        notifications: state.notifications_enabled,
-        notification_subtitle: format!("Alert at or below {}%", state.low_battery_threshold),
+        notifications: snapshot.is_some() && state.notifications_enabled,
+        notifications_sensitive: snapshot.is_some(),
+        notification_subtitle: snapshot
+            .map(|s| format!("Alert at or below {}%", s.low_battery_threshold))
+            .unwrap_or_default(),
     }
 }
 
@@ -147,16 +154,36 @@ impl Action {
 
 pub async fn run_worker(
     bus: &Connection,
-    states: UnboundedSender<KeyboardState>,
+    states: UnboundedSender<Option<KeyboardState>>,
     mut actions: UnboundedReceiver<Action>,
 ) -> zbus::Result<()> {
     let proxy = client::proxy(bus).await?;
+    let mut owners = proxy.receive_owner_changed().await?;
+    // Drop outstanding calls and buffered signals with their owner. A newly
+    // started daemon may have published its first state before we noticed it.
+    loop {
+        tokio::select! {
+            biased;
+            _ = states.closed() => return Ok(()),
+            owner = owners.next() => {
+                if owner.is_none() {
+                    return Ok(());
+                }
+            }
+            result = follow_daemon(&proxy, &states, &mut actions) => return result,
+        }
+    }
+}
+
+async fn follow_daemon(
+    proxy: &Proxy<'_>,
+    states: &UnboundedSender<Option<KeyboardState>>,
+    actions: &mut UnboundedReceiver<Action>,
+) -> zbus::Result<()> {
     // Subscribe to StateChanged signals before requesting the initial snapshot.
     let mut changes = proxy.receive_signal("StateChanged").await?;
-    let mut current = snapshot(&proxy).await;
-    if let Some(state) = &current {
-        let _ = states.send(state.clone());
-    }
+    let mut current = snapshot(proxy).await;
+    let _ = states.send(current.clone());
     // Trigger an automatic background refresh on open so state is always fresh.
     let refresh = proxy.call::<_, _, String>("Refresh", &()).fuse();
     tokio::pin!(refresh);
@@ -172,23 +199,21 @@ pub async fn run_worker(
             }
             action = actions.recv() => {
                 let Some(action) = action else { return Ok(()) };
-                match action.send(&proxy).await {
+                match action.send(proxy).await {
                     Ok(raw) => raw,
                     Err(_) => {
                         // GTK moved the switch already. Reapply the daemon's state,
                         // or the last confirmed state if the read also failed.
-                        current = snapshot(&proxy).await.or(current);
-                        if let Some(state) = &current {
-                            let _ = states.send(state.clone());
-                        }
+                        current = snapshot(proxy).await.or(current);
+                        let _ = states.send(current.clone());
                         continue;
                     }
                 }
             }
         };
         if let Some(state) = raw.and_then(|s| serde_json::from_str::<KeyboardState>(&s).ok()) {
-            let _ = states.send(state.clone());
             current = Some(state);
+            let _ = states.send(current.clone());
         }
     }
 }
