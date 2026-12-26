@@ -1,5 +1,4 @@
 use std::io::{self, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
@@ -7,8 +6,9 @@ use serde_json::json;
 use zbus::{Connection, MatchRule, MessageStream};
 
 use splits::ble::BluezBackend;
-use splits::protocol::{KeyboardState, format_waybar_payload, merge_keyboard_states};
-use splits::usb::scan_usb_keyboards;
+use splits::cli::{Snapshot, daemon_get_state};
+use splits::protocol::{KeyboardState, format_waybar_payload};
+use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 #[derive(Parser, Debug)]
@@ -56,22 +56,12 @@ enum Command {
     Popover,
 }
 
-async fn direct_poll(filter: &str) -> KeyboardState {
-    let ble_state = match Connection::system().await {
-        Ok(sys_bus) => BluezBackend::new(sys_bus, filter.to_string()).poll().await,
-        Err(_) => None,
-    };
-    let usb_state = scan_usb_keyboards(filter).into_iter().next();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .ok();
-    merge_keyboard_states(ble_state, usb_state, true, 20, now)
-}
-
-async fn daemon_get_state(bus: &Connection) -> Result<String, zbus::Error> {
-    let proxy = zbus::Proxy::new(bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await?;
-    proxy.call("GetState", &()).await
+async fn print_snapshot(snapshot: Snapshot, filter: &str) {
+    let session = Connection::session().await.ok();
+    let line = snapshot
+        .read(session.as_ref(), Connection::system(), &UsbRoots::default(), filter)
+        .await;
+    println!("{line}");
 }
 
 fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) {
@@ -114,31 +104,7 @@ async fn main() {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.cmd {
         Command::Status { pretty, filter } => {
-            let json_str = match Connection::session().await {
-                Ok(bus) => match daemon_get_state(&bus).await {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let st = direct_poll(&filter).await;
-                        serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
-                    }
-                },
-                Err(_) => {
-                    let st = direct_poll(&filter).await;
-                    serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
-                }
-            };
-            if pretty {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&val).unwrap_or(json_str)
-                    );
-                } else {
-                    println!("{json_str}");
-                }
-            } else {
-                println!("{json_str}");
-            }
+            print_snapshot(Snapshot::Status { pretty }, &filter).await;
             Ok(())
         }
         Command::Watch => cmd_watch(false, false).await,
@@ -163,16 +129,7 @@ async fn main() {
             if watch {
                 cmd_watch(true, show_disconnected).await
             } else {
-                let st = match Connection::session().await {
-                    Ok(bus) => match daemon_get_state(&bus).await {
-                        Ok(s) => serde_json::from_str::<KeyboardState>(&s)
-                            .unwrap_or_else(|_| KeyboardState::default()),
-                        Err(_) => direct_poll(&filter).await,
-                    },
-                    Err(_) => direct_poll(&filter).await,
-                };
-                let wb = format_waybar_payload(&st, show_disconnected);
-                println!("{}", serde_json::to_string(&wb).unwrap_or_default());
+                print_snapshot(Snapshot::Waybar { show_disconnected }, &filter).await;
                 Ok(())
             }
         }

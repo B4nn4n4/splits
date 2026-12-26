@@ -1,0 +1,280 @@
+mod common;
+
+use std::fs;
+use std::process::Output;
+use std::time::Duration;
+
+use common::bluez::{FakeBluez, Reply};
+use common::{PrivateBus, TempDir};
+use serde_json::{Value, json};
+use splits::cli::Snapshot;
+use splits::protocol::{
+    HATSU_CONTROL_UUID, HalfBattery, KeyboardState, USB_BATTERY_DESC_FRAGMENTS,
+};
+use splits::{BUS_NAME, OBJ_PATH};
+use tokio::process::Command;
+use tokio::time::timeout;
+use zbus::Connection;
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn keyboard() -> String {
+    let state = KeyboardState {
+        connected: true,
+        name: Some("Hatsu".into()),
+        transport: "ble".into(),
+        left: HalfBattery {
+            available: true,
+            level: Some(67),
+            ..Default::default()
+        },
+        lowest_level: Some(67),
+        ..Default::default()
+    };
+    serde_json::to_string(&state).unwrap()
+}
+
+struct FakeDaemon;
+
+impl FakeDaemon {
+    async fn serve(self, bus: &PrivateBus) -> Connection {
+        let conn = bus.connect().await;
+        conn.object_server().at(OBJ_PATH, self).await.unwrap();
+        conn.request_name(BUS_NAME).await.unwrap();
+        conn
+    }
+}
+
+#[zbus::interface(name = "dev.b4nn4n4.Splits1")]
+impl FakeDaemon {
+    fn get_state(&self) -> String {
+        keyboard()
+    }
+
+    fn refresh(&self) -> String {
+        keyboard()
+    }
+
+    fn set_notifications(&self, enabled: bool) -> bool {
+        enabled
+    }
+
+    fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        match policy.as_str() {
+            "on" | "off" | "default" => Ok(json!({"policy": policy}).to_string()),
+            _ => Err(zbus::fdo::Error::Failed("invalid policy".into())),
+        }
+    }
+
+    fn stop_charging(&self) -> String {
+        keyboard()
+    }
+}
+
+// One-shot status and waybar can fall back to real hidraw paths. Exercise those
+// through Snapshot::read with fixture roots, even when the daemon is running.
+fn cli(bus: &PrivateBus, args: &[&str]) -> Command {
+    assert!(!args.starts_with(&["status"]));
+    assert!(!args.starts_with(&["waybar"]) || args.contains(&"--watch"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_splits"));
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", bus.address())
+        .env("TOKIO_WORKER_THREADS", "1")
+        .args(args)
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn run(bus: &PrivateBus, args: &[&str]) -> Output {
+    timeout(LIMIT, cli(bus, args).output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn success(out: Output) -> String {
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn failure(out: Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn json_value(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap()
+}
+
+#[tokio::test]
+async fn daemon_commands_print_one_line_and_forward_arguments() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon.serve(&bus).await;
+    for args in [&["refresh"][..], &["do", "stop-charging"]] {
+        assert_eq!(success(run(&bus, args).await), format!("{}\n", keyboard()));
+    }
+    for policy in ["on", "off", "default"] {
+        let out = success(run(&bus, &["set", "limit80", policy]).await);
+        assert_eq!(out, format!("{{\"policy\":\"{policy}\"}}\n"));
+    }
+    for (value, enabled) in [("ON", true), ("0", false), (" true ", true), ("off", false)] {
+        let out = success(run(&bus, &["set", "notifications", value]).await);
+        assert_eq!(out, format!("{{\"notifications_enabled\":{enabled}}}\n"));
+    }
+}
+
+#[tokio::test]
+async fn bad_input_and_daemon_errors_go_to_stderr() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon.serve(&bus).await;
+    for (args, message) in [
+        (
+            &["set", "notifications", "maybe"][..],
+            "Expected true/false, got \"maybe\"",
+        ),
+        (
+            &["set", "other", "on"],
+            "Unknown setting \"other\"; expected limit80 or notifications",
+        ),
+        (
+            &["do", "sleep"],
+            "Unknown action \"sleep\"; expected stop-charging",
+        ),
+        (
+            &["set", "limit80", "bogus"],
+            "org.freedesktop.DBus.Error.Failed: invalid policy",
+        ),
+    ] {
+        assert_eq!(
+            failure(run(&bus, args).await),
+            format!("splits: {message}\n")
+        );
+    }
+    let out = run(&bus, &["set", "notifications"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("<VALUE>"));
+}
+
+#[tokio::test]
+async fn status_and_waybar_prefer_the_daemon() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon.serve(&bus).await;
+    let client = bus.connect().await;
+    let dir = TempDir::new();
+    let roots = dir.empty_usb_roots();
+    let query = async |format: Snapshot| {
+        format
+            .read(
+                Some(&client),
+                async { panic!("unexpected direct poll") },
+                &roots,
+                "",
+            )
+            .await
+    };
+    assert_eq!(query(Snapshot::Status { pretty: false }).await, keyboard());
+    assert_eq!(
+        query(Snapshot::Status { pretty: true }).await,
+        serde_json::to_string_pretty(&json_value(&keyboard())).unwrap()
+    );
+    assert_eq!(
+        json_value(
+            &query(Snapshot::Waybar {
+                show_disconnected: false
+            })
+            .await
+        ),
+        json!({
+            "text": "󰌌 67%", "tooltip": "Hatsu (BLE)\nLeft: 67%", "class": ["connected", "ble"], "percentage": 67
+        })
+    );
+}
+
+#[tokio::test]
+async fn without_a_daemon_queries_scan_only_fixture_devices_and_honor_the_filter() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dir = TempDir::new();
+    let roots = dir.empty_usb_roots();
+    let usb = dir.path().join("usb");
+    let interface = usb.join("interface");
+    let device = interface.join("device");
+    let battery = device.join("power_supply/battery");
+    fs::create_dir_all(&battery).unwrap();
+    fs::write(usb.join("product"), "Hatsu").unwrap();
+    fs::write(usb.join("idVendor"), "1d50").unwrap();
+    fs::write(usb.join("idProduct"), "615e").unwrap();
+    fs::write(interface.join("bInterfaceNumber"), "02").unwrap();
+    fs::write(
+        device.join("report_descriptor"),
+        USB_BATTERY_DESC_FRAGMENTS.concat(),
+    )
+    .unwrap();
+    fs::write(battery.join("capacity"), "57").unwrap();
+    std::os::unix::fs::symlink(interface, roots.sys_hidraw.join("hidraw0")).unwrap();
+
+    let status = Snapshot::Status { pretty: false };
+    let state = json_value(
+        &status
+            .read(
+                Some(&client),
+                async { Ok(bus.connect().await) },
+                &roots,
+                "hat",
+            )
+            .await,
+    );
+    assert_eq!(state["transport"], "usb");
+    assert_eq!(state["left"]["level"], 57);
+    assert_eq!(state["low_battery_threshold"], 20);
+    assert_eq!(state["notifications_enabled"], true);
+    assert!(state["updated_at"].is_number());
+    let waybar = Snapshot::Waybar {
+        show_disconnected: true,
+    };
+    for (filter, expected) in [("HAT", "󰌌 57%"), ("Zen", "󰌌")] {
+        let line = waybar
+            .read(
+                None,
+                async { Err(zbus::Error::Failure("offline".into())) },
+                &roots,
+                filter,
+            )
+            .await;
+        assert_eq!(json_value(&line)["text"], expected);
+    }
+}
+
+#[tokio::test]
+async fn without_a_daemon_only_hardware_commands_fall_back_to_bluez() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:02").await;
+    let mut sample = vec![0; 22];
+    sample[19] = 1;
+    sample[21] = 3;
+    let control = device
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(sample))
+        .await;
+    let limit = success(run(&bus, &["set", "limit80", "on"]).await);
+    assert_eq!(json_value(&limit)["limit80_policy"], "on");
+    assert_eq!(
+        success(run(&bus, &["do", "stop-charging"]).await),
+        "{\"stopped\":true}\n"
+    );
+    for args in [
+        &["refresh"][..],
+        &["set", "notifications", "on"],
+        &["watch"],
+        &["waybar", "--watch"],
+    ] {
+        let error = failure(run(&bus, args).await);
+        assert!(
+            error.starts_with("splits: org.freedesktop.DBus.Error.ServiceUnknown:"),
+            "{error}"
+        );
+    }
+    assert_eq!(control.writes(), [b"limit:\x01".to_vec(), b"stop".to_vec()]);
+}
