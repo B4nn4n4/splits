@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::protocol::KeyboardState;
 
+/// A keyboard's title and its "Left", "Right" or "charger".
+type Subject = (String, &'static str);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
-    /// The half this is about, or `None` for the charger.
-    half: Option<&'static str>,
+    subject: Subject,
     pub urgency: &'static str,
     pub summary: String,
     pub body: String,
@@ -14,8 +16,9 @@ pub struct Alert {
 pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
-    low_notified: HashSet<&'static str>,
-    locked_notified: bool,
+    notified: HashSet<Subject>,
+    /// The level of each half when it was last known to charge.
+    charging: HashMap<Subject, u8>,
 }
 
 impl NotificationTracker {
@@ -23,8 +26,8 @@ impl NotificationTracker {
         Self {
             low_threshold,
             reset_margin,
-            low_notified: HashSet::new(),
-            locked_notified: false,
+            notified: HashSet::new(),
+            charging: HashMap::new(),
         }
     }
 
@@ -47,16 +50,24 @@ impl NotificationTracker {
             let Some(level) = half.level else {
                 continue;
             };
-            if half.charging == Some(true)
-                || level > self.low_threshold.saturating_add(self.reset_margin)
-            {
-                self.low_notified.remove(label);
+            let subject = (title.to_string(), label);
+            // A missed read says nothing about charging, but a falling level does.
+            let charging = half
+                .charging
+                .unwrap_or_else(|| self.charging.get(&subject).is_some_and(|&l| level >= l));
+            if half.charging == Some(true) {
+                self.charging.insert(subject.clone(), level);
+            } else if !charging {
+                self.charging.remove(&subject);
+            }
+            if charging || level > self.low_threshold.saturating_add(self.reset_margin) {
+                self.notified.remove(&subject);
             } else if state.notifications_enabled
                 && level <= self.low_threshold
-                && self.low_notified.insert(label)
+                && self.notified.insert(subject.clone())
             {
                 alerts.push(Alert {
-                    half: Some(label),
+                    subject,
                     urgency: if level <= 10 { "critical" } else { "normal" },
                     summary: format!("{title}: {label} battery low ({level}%)"),
                     body: format!(
@@ -67,12 +78,12 @@ impl NotificationTracker {
             }
         }
 
+        let subject = (title.to_string(), "charger");
         if state.charger.is_locked {
-            if state.notifications_enabled && !self.locked_notified {
-                self.locked_notified = true;
+            if state.notifications_enabled && self.notified.insert(subject.clone()) {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
-                    half: None,
+                    subject,
                     urgency: "critical",
                     summary: format!("{title}: charger locked ({reason})"),
                     body: "Disconnect power and inspect the keyboard charger state.".to_string(),
@@ -80,7 +91,7 @@ impl NotificationTracker {
             }
         } else if state.charger.supported {
             // A missed control read gives us no evidence that the lock cleared.
-            self.locked_notified = false;
+            self.notified.remove(&subject);
         }
 
         alerts
@@ -88,12 +99,7 @@ impl NotificationTracker {
 
     /// Raise this alert again on the next poll if it still applies.
     pub fn undelivered(&mut self, alert: &Alert) {
-        match alert.half {
-            Some(label) => {
-                self.low_notified.remove(label);
-            }
-            None => self.locked_notified = false,
-        }
+        self.notified.remove(&alert.subject);
     }
 }
 
@@ -203,6 +209,32 @@ mod tests {
         for _ in 0..3 {
             assert!(tracker.evaluate(&state).is_empty());
         }
+    }
+
+    #[test]
+    fn each_keyboard_gets_its_own_alerts() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut zen = low_and_locked();
+        zen.model = Some("Corneish Zen".into());
+        let mut hatsu = low_and_locked();
+        hatsu.model = Some("Hatsu".into());
+        assert_eq!(tracker.evaluate(&zen).len(), 2);
+        assert_eq!(tracker.evaluate(&hatsu).len(), 2);
+        assert!(tracker.evaluate(&zen).is_empty());
+    }
+
+    #[test]
+    fn a_missed_charging_status_counts_as_charging_until_the_level_drops() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_and_locked();
+        state.charger = HatsuChargerState::default();
+        for charging in [Some(true), None, Some(true), None] {
+            state.left.charging = charging;
+            assert!(tracker.evaluate(&state).is_empty(), "{charging:?}");
+        }
+        state.left.level = Some(19);
+        assert_eq!(tracker.evaluate(&state).len(), 1);
+        assert!(tracker.evaluate(&state).is_empty());
     }
 
     #[test]
