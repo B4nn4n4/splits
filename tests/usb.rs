@@ -5,7 +5,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
-use splits::protocol::{HalfBattery, KeyboardState};
+use splits::protocol::{
+    HalfBattery, KeyboardState, decode_ble_split_battery, merge_keyboard_states,
+};
 use splits::usb::{UsbRoots, scan_usb_keyboards_in};
 
 // usb_battery_report_desc in zmk-config/src/usb_battery.c, with both report IDs expanded.
@@ -163,6 +165,31 @@ fn unnamed_keyboards_require_an_empty_filter() {
     fs::write(&product, " \n").unwrap();
     assert!(f.scan("ZMK").is_empty());
     assert_eq!(f.scan("")[0].name.as_deref(), Some("ZMK Keyboard"));
+}
+
+#[test]
+fn cached_right_capacity_cannot_revive_an_explicitly_absent_ble_peer() {
+    let f = Fixture::new();
+    let usb = f.keyboard(1, "Hatsu");
+    supply(&f.interface(&usb, 1, 0), "left", "78", "Full");
+    supply(&f.interface(&usb, 2, 1), "right", "8", "Discharging");
+    let mut ble = KeyboardState {
+        connected: true,
+        name: Some("Hatsu Left".into()),
+        transport: "ble".into(),
+        ..Default::default()
+    };
+    // Without a peer characteristic the sysfs fallback is still useful.
+    let fallback = merge_keyboard_states(Some(ble.clone()), f.scan(""), true, 20, None);
+    assert_eq!(fallback.right.level, Some(8));
+    assert!(fallback.any_low);
+
+    ble.right = decode_ble_split_battery(&[1, 0, 0, 0]).unwrap();
+    let state = merge_keyboard_states(Some(ble), f.scan(""), true, 20, None);
+    assert!(!state.right.available);
+    assert_eq!(state.right.level, None);
+    assert_eq!(state.lowest_level, Some(78));
+    assert!(!state.any_low);
 }
 
 #[tokio::test]

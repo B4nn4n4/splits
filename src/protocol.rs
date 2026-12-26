@@ -397,6 +397,14 @@ pub fn decode_usb_feature2(data: &[u8]) -> Option<HalfBattery> {
 }
 
 fn merge_half(usb: &HalfBattery, ble: &HalfBattery) -> HalfBattery {
+    // Linux can cache the last power_supply reading after a split disconnect.
+    // A BLE peer report with available=0 explicitly invalidates that sample.
+    if !ble.available
+        && ble.source.as_deref() == Some("ble")
+        && usb.source.as_deref() == Some("usb-sysfs")
+    {
+        return ble.clone();
+    }
     let available = usb.available || ble.available;
     let level = if usb.available { usb.level } else { ble.level };
     let charging = if usb.available && usb.charging.is_some() {
