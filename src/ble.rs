@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use tokio::time::{Instant, error::Elapsed, timeout};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -169,11 +170,25 @@ pub fn discover_zmk_ble_devices(
 pub struct BluezBackend {
     bus: Connection,
     name_filter: String,
+    call_timeout: Duration,
+    poll_timeout: Duration,
 }
 
 impl BluezBackend {
     pub fn new(bus: Connection, name_filter: String) -> Self {
-        Self { bus, name_filter }
+        Self {
+            bus,
+            name_filter,
+            call_timeout: Duration::from_secs(5),
+            poll_timeout: Duration::from_secs(12),
+        }
+    }
+
+    /// Override the limit for each BlueZ call and for discovery and all reads in one poll.
+    pub fn with_timeouts(mut self, call: Duration, poll: Duration) -> Self {
+        self.call_timeout = call;
+        self.poll_timeout = poll;
+        self
     }
 
     async fn get_managed_objects(&self) -> zbus::Result<ManagedObjects> {
@@ -187,29 +202,41 @@ impl BluezBackend {
         proxy.call("GetManagedObjects", &()).await
     }
 
-    async fn read_gatt_value(&self, path: &str, iface: &str) -> Option<Vec<u8>> {
-        let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, iface)
-            .await
-            .ok()?;
-        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-        proxy.call::<_, _, Vec<u8>>("ReadValue", &(opts)).await.ok()
+    async fn read_gatt_value(
+        &self,
+        path: &str,
+        iface: &str,
+        remaining: Duration,
+    ) -> Result<Option<Vec<u8>>, Elapsed> {
+        timeout(self.call_timeout.min(remaining), async {
+            let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, iface)
+                .await
+                .ok()?;
+            let opts: HashMap<&str, Value<'_>> = HashMap::new();
+            proxy.call::<_, _, Vec<u8>>("ReadValue", &opts).await.ok()
+        })
+        .await
     }
 
     async fn write_gatt_value(&self, path: &str, payload: &[u8]) -> Result<(), String> {
-        let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, GATT_CHAR_IFACE)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("type", Value::from("request"));
-        let data = payload.to_vec();
-        proxy
-            .call::<_, _, ()>("WriteValue", &(data, opts))
-            .await
-            .map_err(|e| e.to_string())
+        timeout(self.call_timeout, async {
+            let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, GATT_CHAR_IFACE).await?;
+            let opts = HashMap::from([("type", Value::from("request"))]);
+            proxy.call::<_, _, ()>("WriteValue", &(payload, opts)).await
+        })
+        .await
+        .map_err(|_| "BlueZ write timed out. The keyboard may have applied the command.")?
+        .map_err(|e| e.to_string())
     }
 
-    async fn selected_device(&self) -> Result<Option<BleDeviceHandles>, String> {
-        let objects = self.get_managed_objects().await.map_err(|e| e.to_string())?;
+    async fn selected_device(
+        &self,
+        remaining: Duration,
+    ) -> Result<Option<BleDeviceHandles>, String> {
+        let objects = timeout(self.call_timeout.min(remaining), self.get_managed_objects())
+            .await
+            .map_err(|_| "BlueZ discovery timed out")?
+            .map_err(|e| e.to_string())?;
         let handles = discover_zmk_ble_devices(&objects, &self.name_filter);
         Ok(handles.into_iter().min_by_key(|h| {
             std::cmp::Reverse((
@@ -223,14 +250,26 @@ impl BluezBackend {
 
     async fn control_path(&self) -> Result<String, String> {
         // BlueZ can retain GATT objects after a disconnect. Recheck Device1 on every command.
-        self.selected_device()
+        self.selected_device(self.call_timeout)
             .await?
             .and_then(|dev| dev.hatsu_control_char)
             .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())
     }
 
     pub async fn poll(&self) -> Option<KeyboardState> {
-        let dev = self.selected_device().await.ok()??;
+        let start = Instant::now();
+        let dev = self.selected_device(self.poll_timeout).await.ok()??;
+        // Keep partial data, but don't queue more requests for a stalled device.
+        let mut timed_out = false;
+        let mut read = async |path: &str, iface: &str| {
+            if timed_out {
+                return None;
+            }
+            let remaining = self.poll_timeout.checked_sub(start.elapsed())?;
+            let result = self.read_gatt_value(path, iface, remaining).await;
+            timed_out = result.is_err();
+            result.ok().flatten()
+        };
         let mut left = HalfBattery::default();
         let mut right = HalfBattery::default();
 
@@ -240,13 +279,12 @@ impl BluezBackend {
             && dev.bas_level_chars.iter().all(|(_, cpf)| cpf.is_some());
         for (char_path, cpf_path) in &dev.bas_level_chars {
             // A failed read still occupies its half's slot in descriptor order.
-            let level = self
-                .read_gatt_value(char_path, GATT_CHAR_IFACE)
+            let level = read(char_path, GATT_CHAR_IFACE)
                 .await
                 .as_deref()
                 .and_then(decode_bas_level);
             let order = if use_cpf && let Some(cpf) = cpf_path {
-                self.read_gatt_value(cpf, GATT_DESC_IFACE)
+                read(cpf, GATT_DESC_IFACE)
                     .await
                     .as_deref()
                     .and_then(decode_cpf_description)
@@ -284,7 +322,7 @@ impl BluezBackend {
 
         // BAS 1.1 charging state (central half)
         if let Some(bls_path) = &dev.bls_char {
-            if let Some(raw) = self.read_gatt_value(bls_path, GATT_CHAR_IFACE).await {
+            if let Some(raw) = read(bls_path, GATT_CHAR_IFACE).await {
                 if let Some(bls) = decode_bls(&raw) {
                     left.charging = Some(bls.charging);
                 }
@@ -293,7 +331,7 @@ impl BluezBackend {
 
         // Right-half split battery GATT relay
         if let Some(peer_path) = &dev.split_battery_peer_char {
-            if let Some(raw) = self.read_gatt_value(peer_path, GATT_CHAR_IFACE).await {
+            if let Some(raw) = read(peer_path, GATT_CHAR_IFACE).await {
                 if let Some(peer) = decode_ble_split_battery(&raw) {
                     right = peer;
                 }
@@ -303,7 +341,7 @@ impl BluezBackend {
         // Hatsu charge control (without voltage)
         let mut charger = HatsuChargerState::default();
         if let Some(ctrl_path) = &dev.hatsu_control_char {
-            if let Some(raw) = self.read_gatt_value(ctrl_path, GATT_CHAR_IFACE).await {
+            if let Some(raw) = read(ctrl_path, GATT_CHAR_IFACE).await {
                 if let Some(decoded) = decode_hatsu_control(&raw) {
                     if left.charging.is_none() {
                         left.charging = Some(decoded.mode.as_deref() == Some("charging"));
@@ -336,7 +374,11 @@ impl BluezBackend {
 
         let expected = policy.trim().to_ascii_lowercase();
         for _ in 0..15 {
-            if let Some(raw) = self.read_gatt_value(&path, GATT_CHAR_IFACE).await {
+            let raw = self
+                .read_gatt_value(&path, GATT_CHAR_IFACE, self.call_timeout)
+                .await
+                .map_err(|_| "BlueZ read timed out while verifying the charging policy")?;
+            if let Some(raw) = raw {
                 if let Some(ctrl) = decode_hatsu_control(&raw) {
                     if ctrl.limit80_pending != Some(true) {
                         if ctrl.limit80_save_error == Some(true)

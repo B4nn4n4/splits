@@ -1,5 +1,7 @@
 mod common;
 
+use std::time::Duration;
+
 use common::PrivateBus;
 use common::bluez::{FakeBluez, Reply};
 use splits::ble::BluezBackend;
@@ -7,6 +9,11 @@ use splits::protocol::{
     BAS_BLS_UUID, BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, SPLIT_BATTERY_PEER_UUID,
     ZMK_STUDIO_SERVICE_UUID,
 };
+use tokio::time::timeout;
+
+const GUARD: Duration = Duration::from_secs(1);
+const SHORT: Duration = Duration::from_millis(150);
+const LONG: Duration = Duration::from_secs(3);
 
 #[tokio::test]
 async fn a_single_battery_level_needs_a_matching_filter_or_another_zmk_hint() {
@@ -318,4 +325,88 @@ async fn limit_uses_the_current_keyboard_even_without_an_intervening_poll() {
     assert!(filtered.set_charge_limit("on").await.is_err());
     assert!(filtered.stop_charging().await.is_err());
     assert_eq!(control.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn unresponsive_bluez_cannot_block_discovery() {
+    let bus = PrivateBus::start();
+    // Own the name but never dispatch GetManagedObjects.
+    let stalled = bus.connect().await;
+    stalled.request_name("org.bluez").await.unwrap();
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
+    let state = timeout(GUARD, backend.poll()).await.expect("poll hung");
+    assert!(state.is_none());
+    let err = timeout(GUARD, backend.stop_charging())
+        .await
+        .expect("stop hung")
+        .unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+}
+
+#[tokio::test]
+async fn a_read_timeout_keeps_partial_data_and_skips_remaining_reads_until_next_poll() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    keyboard
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![47]))
+        .await;
+    let stalled = keyboard.characteristic(BAS_LEVEL_UUID, Reply::Hang).await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
+    let state = timeout(GUARD, backend.poll())
+        .await
+        .expect("read hung")
+        .unwrap();
+    assert_eq!((state.left.level, state.right.level), (Some(47), None));
+    assert_eq!((stalled.reads(), ctrl.reads()), (1, 0));
+
+    stalled.set_read(Reply::Value(vec![63]));
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.right.level, Some(63));
+    assert!(state.charger.supported);
+}
+
+#[tokio::test]
+async fn poll_deadline_can_cut_short_a_descriptor_read() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Zen", "AA:BB:CC:DD:EE:01").await;
+    let left = keyboard
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![75]))
+        .await;
+    let desc = keyboard
+        .descriptor(&left, CPF_DESCRIPTOR_UUID, Reply::Hang)
+        .await;
+    let right = keyboard.characteristic(BAS_LEVEL_UUID, Reply::Hang).await;
+    keyboard
+        .descriptor(&right, CPF_DESCRIPTOR_UUID, Reply::Hang)
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(LONG, SHORT);
+    let state = timeout(GUARD, backend.poll())
+        .await
+        .expect("poll exceeded its deadline")
+        .unwrap();
+    assert_eq!(state.left.level, Some(75));
+    assert_eq!((desc.reads(), right.reads()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_write_timeout_reports_an_uncertain_result_and_never_retries() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    ctrl.set_write(Reply::Hang);
+    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
+    let err = timeout(GUARD, backend.stop_charging())
+        .await
+        .expect("write hung")
+        .unwrap_err();
+    assert!(err.contains("timed out") && err.contains("may"), "{err}");
+    assert_eq!(ctrl.writes(), [b"stop"]);
 }
