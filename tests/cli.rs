@@ -334,3 +334,31 @@ async fn waybar_watch_includes_changes_during_get_state() {
         json!({"text":"󰌌 67%", "class":["connected","ble"], "percentage":67, "tooltip":"Hatsu (BLE)\nLeft: 67%"}).to_string(),
         json!({"text":"󰌌", "class":["disconnected"], "tooltip":"ZMK keyboard: not connected"}).to_string()).await;
 }
+
+#[tokio::test]
+async fn closing_the_watch_pipe_after_one_line_exits_quietly() {
+    let bus = PrivateBus::start();
+    let daemon = FakeDaemon::Ready.serve(&bus).await;
+    for args in [&["watch"][..], &["waybar", "--watch"]] {
+        let mut child = cli(&bus, args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(
+            timeout(LIMIT, lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        drop(lines);
+        emit(&daemon, &disconnected()).await;
+        let output = timeout(LIMIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(success(output), "");
+    }
+}

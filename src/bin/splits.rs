@@ -64,16 +64,17 @@ async fn print_snapshot(snapshot: Snapshot, filter: &str) {
     println!("{line}");
 }
 
-fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) {
+fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if waybar {
         if let Ok(st) = serde_json::from_str::<KeyboardState>(payload) {
             let wb = format_waybar_payload(&st, show_disconnected);
-            println!("{}", serde_json::to_string(&wb).unwrap_or_default());
+            writeln!(out, "{wb}")?;
         }
     } else {
-        println!("{payload}");
+        writeln!(out, "{payload}")?;
     }
-    let _ = io::stdout().flush();
+    out.flush()
 }
 
 async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> {
@@ -82,16 +83,18 @@ async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string())?;
     // Queue changes from the daemon while the initial snapshot is in flight.
-    let mut stream = proxy
+    let stream = proxy
         .receive_signal("StateChanged")
         .await
         .map_err(|e| e.to_string())?;
     let initial = daemon_get_state(&bus).await.map_err(|e| e.to_string())?;
-    emit_line(&initial, waybar, show_disconnected);
-
-    while let Some(msg) = stream.next().await {
-        if let Ok(payload) = msg.body().deserialize::<String>() {
-            emit_line(&payload, waybar, show_disconnected);
+    let changes = stream.filter_map(|msg| std::future::ready(msg.body().deserialize::<String>().ok()));
+    let mut lines = futures_util::stream::iter([initial]).chain(changes);
+    while let Some(payload) = lines.next().await {
+        match emit_line(&payload, waybar, show_disconnected) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(err) => return Err(err.to_string()),
         }
     }
     Ok(())
