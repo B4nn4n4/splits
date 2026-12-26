@@ -270,3 +270,52 @@ async fn stop_charging_writes_the_stop_command() {
     let err = backend.stop_charging().await.unwrap_err();
     assert!(err.contains("Not Authorized"), "{err}");
 }
+
+#[tokio::test]
+async fn stop_rechecks_the_keyboard_after_disconnect_and_failed_discovery() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let control = device
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 20]))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    assert!(backend.poll().await.unwrap().charger.supported);
+    bluez.connection.release_name("org.bluez").await.unwrap();
+    assert!(backend.poll().await.is_none());
+    device.set_connected(false).await;
+    bluez.connection.request_name("org.bluez").await.unwrap();
+
+    assert!(backend.stop_charging().await.is_err());
+    assert!(control.writes().is_empty());
+    device.set_connected(true).await;
+    backend.stop_charging().await.unwrap();
+    assert_eq!(control.writes(), [b"stop"]);
+    assert_eq!(control.reads(), 1, "stop does not need a telemetry poll");
+}
+
+#[tokio::test]
+async fn limit_uses_the_current_keyboard_even_without_an_intervening_poll() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let old = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let stale = old
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    let client = bus.connect().await;
+    let backend = BluezBackend::new(client.clone(), String::new());
+    assert!(backend.poll().await.unwrap().charger.supported);
+    old.set_connected(false).await;
+    let current = bluez.device("Hatsu 2", "AA:BB:CC:DD:EE:02").await;
+    let control = current
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+
+    backend.set_charge_limit("default").await.unwrap();
+    assert!(stale.writes().is_empty());
+    assert_eq!(control.writes(), [b"limit:\x00"]);
+    let filtered = BluezBackend::new(client, "Zen".into());
+    assert!(filtered.set_charge_limit("on").await.is_err());
+    assert!(filtered.stop_charging().await.is_err());
+    assert_eq!(control.writes().len(), 1);
+}

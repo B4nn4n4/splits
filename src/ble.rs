@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -170,16 +169,11 @@ pub fn discover_zmk_ble_devices(
 pub struct BluezBackend {
     bus: Connection,
     name_filter: String,
-    last_control_char: Mutex<Option<String>>,
 }
 
 impl BluezBackend {
     pub fn new(bus: Connection, name_filter: String) -> Self {
-        Self {
-            bus,
-            name_filter,
-            last_control_char: Mutex::new(None),
-        }
+        Self { bus, name_filter }
     }
 
     async fn get_managed_objects(&self) -> zbus::Result<ManagedObjects> {
@@ -214,25 +208,29 @@ impl BluezBackend {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn poll(&self) -> Option<KeyboardState> {
-        let objects = self.get_managed_objects().await.ok()?;
-        let mut handles = discover_zmk_ble_devices(&objects, &self.name_filter);
-        if handles.is_empty() {
-            *self.last_control_char.lock().await = None;
-            return None;
-        }
-
-        handles.sort_by_key(|h| {
+    async fn selected_device(&self) -> Result<Option<BleDeviceHandles>, String> {
+        let objects = self.get_managed_objects().await.map_err(|e| e.to_string())?;
+        let handles = discover_zmk_ble_devices(&objects, &self.name_filter);
+        Ok(handles.into_iter().min_by_key(|h| {
             std::cmp::Reverse((
                 h.hatsu_control_char.is_some(),
                 h.split_battery_peer_char.is_some(),
                 h.bls_char.is_some(),
                 h.bas_level_chars.len(),
             ))
-        });
-        let dev = handles.remove(0);
-        *self.last_control_char.lock().await = dev.hatsu_control_char.clone();
+        }))
+    }
 
+    async fn control_path(&self) -> Result<String, String> {
+        // BlueZ can retain GATT objects after a disconnect. Recheck Device1 on every command.
+        self.selected_device()
+            .await?
+            .and_then(|dev| dev.hatsu_control_char)
+            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())
+    }
+
+    pub async fn poll(&self) -> Option<KeyboardState> {
+        let dev = self.selected_device().await.ok()??;
         let mut left = HalfBattery::default();
         let mut right = HalfBattery::default();
 
@@ -332,15 +330,8 @@ impl BluezBackend {
     }
 
     pub async fn set_charge_limit(&self, policy: &str) -> Result<HatsuChargerState, String> {
-        let mut char_path = self.last_control_char.lock().await.clone();
-        if char_path.is_none() {
-            let _ = self.poll().await;
-            char_path = self.last_control_char.lock().await.clone();
-        }
-        let path = char_path
-            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())?;
-
         let payload = encode_hatsu_limit_command(policy)?;
+        let path = self.control_path().await?;
         self.write_gatt_value(&path, &payload).await?;
 
         let expected = policy.trim().to_ascii_lowercase();
@@ -363,13 +354,7 @@ impl BluezBackend {
     }
 
     pub async fn stop_charging(&self) -> Result<(), String> {
-        let mut char_path = self.last_control_char.lock().await.clone();
-        if char_path.is_none() {
-            let _ = self.poll().await;
-            char_path = self.last_control_char.lock().await.clone();
-        }
-        let path = char_path
-            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())?;
+        let path = self.control_path().await?;
         let payload = encode_hatsu_stop_command();
         self.write_gatt_value(&path, &payload).await
     }
