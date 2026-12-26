@@ -886,6 +886,8 @@ mod tests {
             name: Some("Hatsu Left".to_string()),
             model: Some("Hatsu".to_string()),
             transport: "ble".to_string(),
+            ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ble_path: Some("/private/bluez/path".into()),
             left: HalfBattery {
                 available: true,
                 level: Some(79),
@@ -930,7 +932,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let merged = merge_keyboard_states(Some(ble), Some(usb), true, 20, None);
+        let merged = merge_keyboard_states(Some(ble), Some(usb), false, 25, Some(123.5));
         assert_eq!(merged.transport, "usb+ble");
         assert_eq!(merged.left.level, Some(80));
         assert_eq!(merged.left.source.as_deref(), Some("usb+ble"));
@@ -938,11 +940,101 @@ mod tests {
         assert_eq!(merged.right.source.as_deref(), Some("ble"));
         assert_eq!(merged.lowest_level, Some(58));
 
-        let wb = format_waybar_payload(&merged, false);
-        assert_eq!(wb["text"], "󰌌 L 80%⚡ R 58%⚡");
-        let tip = format_tooltip(&merged);
-        assert!(!tip.contains('V'));
-        assert!(tip.contains("Left: 80%⚡"));
-        assert!(tip.contains("Right: 58%⚡"));
+        // GetState, StateChanged and splits status share this serialized state.
+        assert_eq!(
+            serde_json::to_value(&merged).unwrap(),
+            json!({
+                "connected": true, "name": "Hatsu Left", "model": "Hatsu",
+                "transport": "usb+ble", "ble_address": "AA:BB:CC:DD:EE:FF",
+                "left": {
+                    "available": true, "level": 80, "charging": true,
+                    "power_source": "USB", "source": "usb+ble"
+                },
+                "right": {
+                    "available": true, "level": 58, "charging": true,
+                    "power_source": null, "source": "ble"
+                },
+                "charger": {
+                    "supported": true, "mode": "armed", "reason": null, "seconds": null,
+                    "valid": false, "vbus": null, "p0_05": null, "qi_source": null,
+                    "qi_auto": null, "qi_awake": null, "idle": null, "green80": null,
+                    "limit80_effective": true, "limit80_policy": "on", "limit80_default": null,
+                    "limit80_pending": null, "limit80_save_error": null, "limit80_capped": null,
+                    "can_stop": false, "is_locked": false, "power_source": null
+                },
+                "lowest_level": 58, "any_charging": true, "any_low": false,
+                "notifications_enabled": false, "low_battery_threshold": 25, "updated_at": 123.5
+            })
+        );
+        assert_eq!(
+            format_waybar_payload(&merged, false),
+            json!({
+                "text": "󰌌 L 80%⚡ R 58%⚡",
+                "tooltip": "Hatsu (USB+BLE)\nLeft: 80%⚡\nRight: 58%⚡\nCharger: armed · 80% limit: on (on)",
+                "class": ["connected", "usb-ble", "charging"],
+                "percentage": 58
+            })
+        );
+    }
+
+    #[test]
+    fn charging_suppresses_low_only_for_that_half_and_faults_are_visible() {
+        let mut state = keyboard("Hatsu", "ble", 0);
+        state.left.charging = Some(true);
+        let mut frame = [0; 22];
+        frame[0] = 5;
+        frame[19] = 1;
+        frame[20] = 0x9c;
+        frame[21] = 3;
+        state.charger = decode_hatsu_control(&frame).unwrap();
+        state.refresh_derived();
+        assert_eq!(state.left.power_source.as_deref(), Some("Qi"));
+        assert!(!state.any_low);
+        assert_eq!(
+            format_waybar_payload(&state, false),
+            json!({
+                "text": "󰌌 0%⚡",
+                "tooltip": "Hatsu (BLE)\nLeft: 0%⚡ · Qi\nCharger: charging · 80% limit: on (on)",
+                "class": ["connected", "ble", "charging"],
+                "percentage": 0
+            })
+        );
+
+        state.right = decode_ble_split_battery(&[1, 1, 20, 0]).unwrap();
+        state.refresh_derived();
+        assert!(state.any_low && state.any_charging);
+        assert_eq!(state.lowest_level, Some(0));
+        state.left.charging = Some(false);
+        state.charger.mode = Some("locked".into());
+        state.refresh_derived();
+        assert_eq!(state.left.power_source, None);
+        assert!(!state.any_charging && !state.charger.can_stop);
+        assert_eq!(
+            format_waybar_payload(&state, false)["class"],
+            json!(["connected", "ble", "low", "fault"])
+        );
+    }
+
+    #[test]
+    fn waybar_omits_percentage_without_a_reading() {
+        let mut state = KeyboardState::default();
+        for (show, text) in [(false, ""), (true, "󰌌")] {
+            assert_eq!(
+                format_waybar_payload(&state, show),
+                json!({
+                    "text": text, "tooltip": "ZMK keyboard: not connected",
+                    "class": ["disconnected"]
+                })
+            );
+        }
+        state.connected = true;
+        state.transport = "usb".into();
+        assert_eq!(
+            format_waybar_payload(&state, false),
+            json!({
+                "text": "󰌌", "tooltip": "ZMK Keyboard (USB)",
+                "class": ["connected", "usb"]
+            })
+        );
     }
 }
