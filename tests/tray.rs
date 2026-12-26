@@ -279,3 +279,57 @@ async fn layout_filters_the_parent_and_each_child() {
         ]
     );
 }
+
+#[tokio::test]
+async fn empty_group_queries_return_the_whole_layout() {
+    let tray = Tray::new(charging(), false).await;
+    let (_, (id, root, children)) = tray.layout(0, -1, &[]).await;
+    let mut expected = vec![(id, root)];
+    for child in children {
+        let (id, props, _) = Item::try_from(child).unwrap();
+        expected.push((id, props));
+    }
+    let all: Vec<(i32, Properties)> = tray
+        .menu
+        .call(
+            "GetGroupProperties",
+            &(Vec::<i32>::new(), Vec::<String>::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all.len(), expected.len());
+    assert_eq!(all, expected);
+}
+
+#[tokio::test]
+async fn group_properties_filter_names_and_skip_missing_items() {
+    let tray = Tray::new(charging(), false).await;
+    tray.state.write().unwrap().notifications_enabled = false;
+    let props: Vec<(i32, Properties)> = tray
+        .menu
+        .call(
+            "GetGroupProperties",
+            &(vec![21, 999, 12], vec!["toggle-state", "unknown"]),
+        )
+        .await
+        .unwrap();
+    let toggle = |value: i32| HashMap::from([("toggle-state".into(), OwnedValue::from(value))]);
+    assert_eq!(props, [(21, toggle(0)), (12, toggle(1))]);
+}
+
+#[tokio::test]
+async fn single_property_queries_include_the_menu_root() {
+    let tray = Tray::new(charging(), false).await;
+    let display: OwnedValue = tray
+        .menu
+        .call("GetProperty", &(0, "children-display"))
+        .await
+        .unwrap();
+    assert_eq!(String::try_from(display).unwrap(), "submenu");
+    let checked: OwnedValue = tray
+        .menu
+        .call("GetProperty", &(12, "toggle-state"))
+        .await
+        .unwrap();
+    assert_eq!(i32::try_from(checked).unwrap(), 1);
+}

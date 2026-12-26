@@ -179,28 +179,26 @@ impl DBusMenu {
     fn get_group_properties(
         &self,
         ids: Vec<i32>,
-        _property_names: Vec<String>,
+        property_names: Vec<String>,
     ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-        let st = self.state.read().unwrap().clone();
-        let by_id: HashMap<i32, HashMap<String, OwnedValue>> = build_menu_items(&st)
-            .into_iter()
-            .map(|(id, props, _)| (id, props))
-            .collect();
+        let items = self.items(&property_names);
+        if ids.is_empty() {
+            return items.into_iter().map(|(id, props, _)| (id, props)).collect();
+        }
         ids.into_iter()
-            .filter_map(|id| by_id.get(&id).cloned().map(|p| (id, p)))
+            .filter_map(|id| {
+                let (_, props, _) = items.iter().find(|item| item.0 == id)?;
+                Some((id, props.clone()))
+            })
             .collect()
     }
 
     fn get_property(&self, item_id: i32, name: String) -> OwnedValue {
-        let st = self.state.read().unwrap().clone();
-        for (id, props, _) in build_menu_items(&st) {
-            if id == item_id {
-                if let Some(val) = props.get(&name) {
-                    return val.try_clone().unwrap_or_else(|_| ov_str(""));
-                }
-            }
-        }
-        ov_str("")
+        self.items(&[])
+            .into_iter()
+            .find(|item| item.0 == item_id)
+            .and_then(|(_, mut props, _)| props.remove(&name))
+            .unwrap_or_else(|| ov_str(""))
     }
 
     fn event(&self, item_id: i32, event_id: String, _data: Value<'_>, _timestamp: u32) {
