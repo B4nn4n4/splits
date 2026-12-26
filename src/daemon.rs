@@ -53,6 +53,10 @@ struct DaemonCore {
     session_bus: Connection,
 }
 
+fn tray_title(state: &KeyboardState) -> &str {
+    state.model.as_deref().or(state.name.as_deref()).unwrap_or("ZMK Keyboard")
+}
+
 impl DaemonCore {
     fn state_json(&self) -> String {
         let st = self.state.read().unwrap();
@@ -67,12 +71,13 @@ impl DaemonCore {
             return;
         }
         let json = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
-        if timeout(SESSION_TIMEOUT, self.emit_updates(&json, &st)).await.is_ok() {
+        let updates = self.emit_updates(&json, &st, last.as_ref());
+        if timeout(SESSION_TIMEOUT, updates).await.is_ok() {
             *last = Some(st);
         }
     }
 
-    async fn emit_updates(&self, json: &str, st: &KeyboardState) {
+    async fn emit_updates(&self, json: &str, st: &KeyboardState, previous: Option<&KeyboardState>) {
         if let Ok(iface_ref) = self
             .session_bus
             .object_server()
@@ -89,6 +94,9 @@ impl DaemonCore {
                 .await
             {
                 let emitter = sni_ref.signal_emitter();
+                if previous.is_none_or(|prev| tray_title(prev) != tray_title(st)) {
+                    let _ = StatusNotifierItem::new_title(emitter).await;
+                }
                 let _ = StatusNotifierItem::new_icon(emitter).await;
                 let _ = StatusNotifierItem::new_tool_tip(emitter).await;
                 let status = if st.connected || self.show_disconnected {

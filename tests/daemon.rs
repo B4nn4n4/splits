@@ -14,6 +14,10 @@ use splits::icon::IconPalette;
 use splits::protocol::{
     BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, KeyboardState, ZMK_STUDIO_SERVICE_UUID,
 };
+use splits::tray::{
+    MENU_ID_LIMIT_TOGGLE, MENU_ID_NOTIFICATIONS, MENU_ID_REFRESH, MENU_ID_STOP_CHARGING, MENU_PATH,
+    SNI_PATH,
+};
 use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::time::{sleep, timeout};
@@ -428,4 +432,101 @@ async fn failed_stop_reports_the_error_and_updates_state() {
     assert_eq!(state.charger.mode.as_deref(), Some("done"));
     assert!(!state.charger.can_stop);
     assert_eq!(next_state(&mut changes).await, state);
+}
+
+async fn menu(api: &Proxy<'_>) -> Proxy<'static> {
+    Proxy::new(
+        api.connection(),
+        BUS_NAME,
+        MENU_PATH,
+        "com.canonical.dbusmenu",
+    )
+    .await
+    .unwrap()
+}
+
+async fn tray(api: &Proxy<'_>) -> Proxy<'static> {
+    Proxy::new(
+        api.connection(),
+        BUS_NAME,
+        SNI_PATH,
+        "org.kde.StatusNotifierItem",
+    )
+    .await
+    .unwrap()
+}
+
+async fn click(menu: &Proxy<'_>, id: i32) {
+    menu.call::<_, _, ()>("Event", &(id, "clicked", Value::from(0), 0u32))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tray_refresh_and_menu_commands_reach_the_daemon() {
+    let mut f = Fixture::new().await;
+    f.config.enable_tray = true;
+    let control = f.hatsu().await;
+    let mut notifications = desktop::notifications(&f.session, false).await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    let menu = menu(&api).await;
+    let mut changes = api.receive_signal("StateChanged").await.unwrap();
+
+    control.set_read(control_value(5, 2, 0x04));
+    tray(&api)
+        .await
+        .call::<_, _, ()>("SecondaryActivate", &(0, 0))
+        .await
+        .unwrap();
+    assert_eq!(next_state(&mut changes).await.charger.seconds, Some(2));
+
+    control.set_read(control_value(5, 3, 0x04));
+    click(&menu, MENU_ID_REFRESH).await;
+    assert_eq!(next_state(&mut changes).await.charger.seconds, Some(3));
+
+    click(&menu, MENU_ID_NOTIFICATIONS).await;
+    assert!(!next_state(&mut changes).await.notifications_enabled);
+    assert!(!get_state(&api).await.notifications_enabled);
+
+    for (flags, on) in [(0x03, true), (0x04, false)] {
+        control.set_read(control_value(5, 4, flags));
+        click(&menu, MENU_ID_LIMIT_TOGGLE).await;
+        assert_eq!(
+            next_state(&mut changes).await.charger.limit80_effective,
+            Some(on)
+        );
+    }
+
+    control.set_write(Reply::Error("Rejected"));
+    click(&menu, MENU_ID_STOP_CHARGING).await;
+    let failure = notifications.next().await;
+    assert!(failure.summary.contains("action failed"));
+    assert!(failure.body.contains("Rejected"));
+    assert_eq!(
+        control.writes(),
+        [
+            b"limit:\x01".to_vec(),
+            b"limit:\x02".to_vec(),
+            b"stop".to_vec()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tray_announces_a_new_keyboard_title() {
+    let mut f = Fixture::new().await;
+    f.config.enable_tray = true;
+    f.zen(Reply::Value(vec![68])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 68).await;
+    let tray = tray(&api).await;
+    let mut titles = tray.receive_signal("NewTitle").await.unwrap();
+    f.hatsu().await;
+    wait_for_hatsu(&api).await;
+    timeout(Duration::from_secs(1), titles.next())
+        .await
+        .expect("missing NewTitle")
+        .unwrap();
+    assert_eq!(tray.get_property::<String>("Title").await.unwrap(), "Hatsu");
 }
