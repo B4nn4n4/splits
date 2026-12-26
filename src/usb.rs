@@ -24,7 +24,11 @@ fn read_hidraw_feature2(dev_path: &Path) -> Option<HalfBattery> {
         .ok()?;
     let mut buf = [2u8, 0, 0, 0];
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGFEATURE_4, buf.as_mut_ptr()) };
-    if rc < 0 {
+    decode_hidraw_reply(rc, buf)
+}
+
+fn decode_hidraw_reply(rc: libc::c_int, buf: [u8; 4]) -> Option<HalfBattery> {
+    if rc != buf.len() as libc::c_int {
         return None;
     }
     decode_usb_feature2(&buf)
@@ -178,4 +182,28 @@ pub fn scan_usb_keyboards_in(
         results.push(ks);
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_feature_reads_allow_sysfs_fallback_but_explicit_absence_does_not() {
+        for (rc, buf) in [
+            (-1, [2, 0, 0, 0]),
+            (0, [2, 0, 0, 0]),
+            (1, [2, 0, 0, 0]),
+            (2, [2, 1, 0, 0]),
+            (3, [2, 1, 42, 0]),
+        ] {
+            assert_eq!(decode_hidraw_reply(rc, buf), None, "ioctl returned {rc}");
+        }
+        let absent = decode_hidraw_reply(4, [2, 0, 0, 0]).unwrap();
+        assert!(!absent.available);
+        assert_eq!(absent.level, None);
+        let empty = decode_hidraw_reply(4, [2, 1, 0, 0]).unwrap();
+        assert!(empty.available);
+        assert_eq!(empty.level, Some(0));
+    }
 }
