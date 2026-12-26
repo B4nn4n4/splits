@@ -1,5 +1,10 @@
 //! Popover presentation and actions independent of GTK.
 
+use futures_util::{FutureExt, StreamExt};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use zbus::{Connection, Proxy};
+
+use crate::client;
 use crate::protocol::{HalfBattery, KeyboardState};
 
 pub struct HalfView {
@@ -113,5 +118,72 @@ pub fn view(state: &KeyboardState) -> View<'_> {
         }),
         notifications: state.notifications_enabled,
         notification_subtitle: format!("Alert at or below {}%", state.low_battery_threshold),
+    }
+}
+
+pub enum Action {
+    SetLimit(bool),
+    StopCharging,
+    SetNotifications(bool),
+}
+
+impl Action {
+    async fn send(self, proxy: &Proxy<'_>) -> zbus::Result<Option<String>> {
+        match self {
+            Self::SetLimit(active) => {
+                let policy = if active { "on" } else { "off" };
+                proxy.call("SetChargeLimit", &(policy,)).await.map(Some)
+            }
+            Self::StopCharging => proxy.call("StopCharging", &()).await.map(Some),
+            Self::SetNotifications(enabled) => {
+                proxy
+                    .call::<_, _, bool>("SetNotifications", &(enabled,))
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+pub async fn run_worker(
+    bus: &Connection,
+    states: UnboundedSender<KeyboardState>,
+    mut actions: UnboundedReceiver<Action>,
+) -> zbus::Result<()> {
+    let proxy = client::proxy(bus).await?;
+    let publish = |raw: String| {
+        if let Ok(state) = serde_json::from_str(&raw) {
+            let _ = states.send(state);
+        }
+    };
+    if let Ok(raw) = client::get_state(&proxy).await {
+        publish(raw);
+    }
+    // Subscribe to StateChanged signals
+    let mut changes = proxy.receive_signal("StateChanged").await?;
+    // Trigger an automatic background refresh on open so state is always fresh.
+    let refresh = proxy.call::<_, _, String>("Refresh", &()).fuse();
+    tokio::pin!(refresh);
+    // Handle UI actions
+    loop {
+        tokio::select! {
+            result = &mut refresh => {
+                if let Ok(raw) = result {
+                    publish(raw);
+                }
+            }
+            message = changes.next() => {
+                let Some(message) = message else { return Ok(()) };
+                if let Ok(raw) = message.body().deserialize::<String>() {
+                    publish(raw);
+                }
+            }
+            action = actions.recv() => {
+                let Some(action) = action else { return Ok(()) };
+                if let Ok(Some(raw)) = action.send(&proxy).await {
+                    publish(raw);
+                }
+            }
+        }
     }
 }

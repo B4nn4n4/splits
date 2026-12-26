@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{PrivateBus, eventually};
-use splits::popover::view;
+use splits::popover::{Action, run_worker, view};
 use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
-use splits::{BUS_NAME, OBJ_PATH};
+use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use zbus::Connection;
 
@@ -69,6 +70,34 @@ impl FakeDaemon {
     fn refresh(&self) -> String {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         self.get_state()
+    }
+
+    fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        let mut state = keyboard();
+        state.charger.limit80_effective = match policy.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => return Err(zbus::fdo::Error::Failed(policy)),
+        };
+        state.charger.limit80_policy = Some(policy);
+        Ok(serde_json::to_string(&state).unwrap())
+    }
+
+    fn stop_charging(&self) -> String {
+        let mut state = keyboard();
+        state.charger.can_stop = false;
+        serde_json::to_string(&state).unwrap()
+    }
+
+    async fn set_notifications(
+        &self,
+        enabled: bool,
+        #[zbus(connection)] conn: &Connection,
+    ) -> bool {
+        let mut state = keyboard();
+        state.notifications_enabled = enabled;
+        emit(conn, &state).await;
+        enabled
     }
 }
 
@@ -198,4 +227,73 @@ fn header_and_controls_reflect_the_effective_policy_and_connection() {
     assert_eq!(v.left.status, "Offline");
     assert!(v.charger.is_none());
     assert!(!v.notifications);
+}
+
+async fn emit(conn: &Connection, state: &KeyboardState) {
+    let payload = serde_json::to_string(state).unwrap();
+    conn.emit_signal(
+        None::<&str>,
+        OBJ_PATH,
+        IFACE_NAME,
+        "StateChanged",
+        &(payload,),
+    )
+    .await
+    .unwrap();
+}
+
+struct Worker {
+    actions: mpsc::UnboundedSender<Action>,
+    states: mpsc::UnboundedReceiver<KeyboardState>,
+    task: tokio::task::JoinHandle<zbus::Result<()>>,
+}
+
+impl Worker {
+    async fn start(bus: &PrivateBus) -> Self {
+        let conn = bus.connect().await;
+        let (state_tx, states) = mpsc::unbounded_channel();
+        let (actions, action_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move { run_worker(&conn, state_tx, action_rx).await });
+        Self {
+            actions,
+            states,
+            task,
+        }
+    }
+
+    async fn next(&mut self) -> KeyboardState {
+        timeout(LIMIT, self.states.recv())
+            .await
+            .expect("missing popover update")
+            .expect("worker exited")
+    }
+}
+
+#[tokio::test]
+async fn worker_refreshes_on_open_and_sends_each_action() {
+    let bus = PrivateBus::start();
+    let daemon = FakeDaemon::default();
+    let server = daemon.serve(&bus).await;
+    let mut worker = Worker::start(&bus).await;
+    assert_eq!(worker.next().await, keyboard());
+    assert_eq!(worker.next().await, keyboard());
+    assert_eq!(daemon.refreshes.load(Ordering::SeqCst), 1);
+
+    for (enabled, policy) in [(true, "on"), (false, "off")] {
+        worker.actions.send(Action::SetLimit(enabled)).unwrap();
+        let state = worker.next().await;
+        assert_eq!(state.charger.limit80_policy.as_deref(), Some(policy));
+        assert_eq!(view(&state).charger.unwrap().limit_active, enabled);
+    }
+    worker.actions.send(Action::StopCharging).unwrap();
+    assert!(!view(&worker.next().await).charger.unwrap().can_stop);
+    worker
+        .actions
+        .send(Action::SetNotifications(false))
+        .unwrap();
+    assert!(!view(&worker.next().await).notifications);
+    emit(&server, &KeyboardState::default()).await;
+    assert_eq!(view(&worker.next().await).subtitle, "DISCONNECTED");
+    drop(worker.actions);
+    timeout(LIMIT, worker.task).await.unwrap().unwrap().unwrap();
 }

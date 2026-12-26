@@ -1,9 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use gtk4::gdk::{Key, MemoryFormat, MemoryTexture};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -12,18 +10,12 @@ use gtk4::{
     GestureClick, Image, Label, Orientation, ProgressBar, Separator, Switch,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use zbus::{Connection, MatchRule, MessageStream};
+use tokio::sync::mpsc;
 
+use splits::client;
 use splits::icon::render_rgba_icon;
 use splits::protocol::KeyboardState;
-use splits::popover::{self, HalfView};
-use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
-
-enum UiAction {
-    SetLimit(String),
-    StopCharging,
-    SetNotifications(bool),
-}
+use splits::popover::{self, Action, HalfView};
 
 const POPOVER_CSS: &str = r#"
 window.splits-window {
@@ -256,8 +248,8 @@ fn apply_state(w: &UiWidgets, st: &KeyboardState) {
 }
 
 fn spawn_dbus_worker(
-    state_tx: mpsc::Sender<KeyboardState>,
-    action_rx: mpsc::Receiver<UiAction>,
+    state_tx: mpsc::UnboundedSender<KeyboardState>,
+    action_rx: mpsc::UnboundedReceiver<Action>,
 ) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -268,79 +260,8 @@ fn spawn_dbus_worker(
         };
 
         rt.block_on(async move {
-            let Ok(bus) = Connection::session().await else {
-                return;
-            };
-            let Ok(proxy) = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await else {
-                return;
-            };
-
-            if let Ok(raw) = proxy.call::<_, _, String>("GetState", &()).await {
-                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                    let _ = state_tx.send(st);
-                }
-            }
-            // Trigger an automatic background refresh on open so state is always fresh.
-            let proxy_refresh = proxy.clone();
-            let tx_refresh = state_tx.clone();
-            tokio::spawn(async move {
-                if let Ok(raw) = proxy_refresh.call::<_, _, String>("Refresh", &()).await {
-                    if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                        let _ = tx_refresh.send(st);
-                    }
-                }
-            });
-
-            // Subscribe to StateChanged signals
-            let bus_sig = bus.clone();
-            let tx_sig = state_tx.clone();
-            tokio::spawn(async move {
-                if let Ok(rule) = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface(IFACE_NAME)
-                    .and_then(|b| b.member("StateChanged"))
-                    .map(|b| b.build())
-                {
-                    if let Ok(mut stream) = MessageStream::for_match_rule(rule, &bus_sig, None).await {
-                        while let Some(Ok(msg)) = stream.next().await {
-                            if let Ok(raw) = msg.body().deserialize::<String>() {
-                                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                                    let _ = tx_sig.send(st);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            // Handle UI actions
-            loop {
-                while let Ok(act) = action_rx.try_recv() {
-                    match act {
-                        UiAction::SetLimit(pol) => {
-                            if let Ok(raw) =
-                                proxy.call::<_, _, String>("SetChargeLimit", &(pol,)).await
-                            {
-                                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                                    let _ = state_tx.send(st);
-                                }
-                            }
-                        }
-                        UiAction::StopCharging => {
-                            if let Ok(raw) = proxy.call::<_, _, String>("StopCharging", &()).await {
-                                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                                    let _ = state_tx.send(st);
-                                }
-                            }
-                        }
-                        UiAction::SetNotifications(enabled) => {
-                            let _ = proxy
-                                .call::<_, _, bool>("SetNotifications", &(enabled,))
-                                .await;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            if let Ok(bus) = client::session().await {
+                let _ = popover::run_worker(&bus, state_tx, action_rx).await;
             }
         });
     });
@@ -521,8 +442,8 @@ fn main() {
         backdrop.add_controller(click);
         win.set_child(Some(&backdrop));
 
-        let (state_tx, state_rx) = mpsc::channel::<KeyboardState>();
-        let (action_tx, action_rx) = mpsc::channel::<UiAction>();
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
         spawn_dbus_worker(state_tx, action_rx);
 
         let syncing_switches = Rc::new(RefCell::new(false));
@@ -531,8 +452,7 @@ fn main() {
             let syncing = syncing_switches.clone();
             limit_switch.connect_state_set(move |_, active| {
                 if !*syncing.borrow() {
-                    let policy = if active { "on" } else { "off" };
-                    let _ = tx.send(UiAction::SetLimit(policy.to_string()));
+                    let _ = tx.send(Action::SetLimit(active));
                 }
                 glib::Propagation::Proceed
             });
@@ -540,7 +460,7 @@ fn main() {
         {
             let tx = action_tx.clone();
             stop_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiAction::StopCharging);
+                let _ = tx.send(Action::StopCharging);
             });
         }
         {
@@ -548,7 +468,7 @@ fn main() {
             let syncing = syncing_switches.clone();
             notif_switch.connect_state_set(move |_, active| {
                 if !*syncing.borrow() {
-                    let _ = tx.send(UiAction::SetNotifications(active));
+                    let _ = tx.send(Action::SetNotifications(active));
                 }
                 glib::Propagation::Proceed
             });
