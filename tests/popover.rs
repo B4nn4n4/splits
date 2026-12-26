@@ -150,7 +150,7 @@ async fn second_activation_closes_cleanly() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             Command::new("grim")
-                .env("WAYLAND_DISPLAY", display)
+                .env("WAYLAND_DISPLAY", &display)
                 .arg(path)
                 .status()
                 .await
@@ -159,13 +159,17 @@ async fn second_activation_closes_cleanly() {
         );
     }
 
-    assert!(
-        timeout(LIMIT, ui.status())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
+    // Exercise the CLI's sibling binary lookup on the second activation.
+    let mut toggle = Command::new(env!("CARGO_BIN_EXE_splits"));
+    toggle
+        .arg("popover")
+        .env("WAYLAND_DISPLAY", &display)
+        .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+        .env("TOKIO_WORKER_THREADS", "1")
+        .kill_on_drop(true);
+    let output = timeout(LIMIT, toggle.output()).await.unwrap().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
     let status = timeout(LIMIT, first.wait()).await.unwrap().unwrap();
     assert!(status.success(), "first popover exited with {status}");
 }
