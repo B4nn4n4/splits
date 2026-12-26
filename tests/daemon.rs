@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use splits::daemon::{self, DaemonConfig};
 use splits::icon::IconPalette;
 use splits::protocol::{
-    BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, KeyboardState, ZMK_STUDIO_SERVICE_UUID,
+    BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, KeyboardState, ZMK_STUDIO_SERVICE_UUID,
 };
 use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
@@ -62,6 +62,13 @@ impl Fixture {
         keyboard.service(ZMK_STUDIO_SERVICE_UUID).await;
         let level = keyboard.characteristic(BAS_LEVEL_UUID, level).await;
         (keyboard, level)
+    }
+
+    async fn hatsu(&self) -> Arc<Attribute> {
+        let keyboard = self.bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:02").await;
+        keyboard
+            .characteristic(HATSU_CONTROL_UUID, control_value(5, 1, 0x04))
+            .await
     }
 
     async fn start(&self) -> Proxy<'static> {
@@ -341,4 +348,84 @@ async fn changing_notifications_during_a_read_survives_the_poll() {
     f.bluez.connection.clone().close().await.unwrap();
     assert!(!pending.await.unwrap().notifications_enabled);
     assert!(!get_state(&api).await.notifications_enabled);
+}
+
+fn control_value(mode: u8, seconds: u16, flags: u8) -> Reply {
+    let mut bytes = vec![0; 22];
+    bytes[0] = mode;
+    bytes[16..18].copy_from_slice(&seconds.to_le_bytes());
+    bytes[19] = 1; // valid
+    bytes[20] = 1; // VBUS
+    bytes[21] = flags;
+    Reply::Value(bytes)
+}
+
+async fn wait_for_hatsu(api: &Proxy<'_>) {
+    eventually("Hatsu charging", LIMIT, async || {
+        get_state(api).await.charger.can_stop
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn charge_commands_publish_readback_and_return_it() {
+    let f = Fixture::new().await;
+    let control = f.hatsu().await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    let mut changes = api.receive_signal("StateChanged").await.unwrap();
+
+    control.set_read(control_value(5, 2, 0x03)); // limit on
+    let limited = decode(api.call("SetChargeLimit", &("on",)).await.unwrap());
+    assert_eq!(limited.charger.limit80_effective, Some(true));
+    assert_eq!(limited, next_state(&mut changes).await);
+    assert_eq!(limited, get_state(&api).await);
+
+    control.set_read(control_value(6, 0, 0x03)); // stopping
+    let stopped = decode(api.call("StopCharging", &()).await.unwrap());
+    assert_eq!(stopped.charger.mode.as_deref(), Some("stopping"));
+    assert_eq!(stopped, next_state(&mut changes).await);
+    assert_eq!(stopped, get_state(&api).await);
+    assert_eq!(control.writes(), [b"limit:\x01".to_vec(), b"stop".to_vec()]);
+}
+
+#[tokio::test]
+async fn failed_limit_save_reports_the_error_and_updates_state() {
+    let f = Fixture::new().await;
+    let control = f.hatsu().await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    let mut changes = api.receive_signal("StateChanged").await.unwrap();
+
+    control.set_read(control_value(5, 4, 0x24)); // save failed, still off
+    let err = api
+        .call::<_, _, String>("SetChargeLimit", &("on",))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, zbus::Error::MethodError(..)), "{err}");
+    let state = get_state(&api).await;
+    assert_eq!(state.charger.limit80_save_error, Some(true));
+    assert_eq!(state.charger.limit80_effective, Some(false));
+    assert_eq!(next_state(&mut changes).await, state);
+}
+
+#[tokio::test]
+async fn failed_stop_reports_the_error_and_updates_state() {
+    let f = Fixture::new().await;
+    let control = f.hatsu().await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    let mut changes = api.receive_signal("StateChanged").await.unwrap();
+
+    control.set_write(Reply::Error("Not Authorized"));
+    control.set_read(control_value(7, 0, 0x04)); // already done
+    let err = api
+        .call::<_, _, String>("StopCharging", &())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Not Authorized"), "{err}");
+    let state = get_state(&api).await;
+    assert_eq!(state.charger.mode.as_deref(), Some("done"));
+    assert!(!state.charger.can_stop);
+    assert_eq!(next_state(&mut changes).await, state);
 }

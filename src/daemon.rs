@@ -188,9 +188,9 @@ impl DaemonCore {
             .ble
             .as_ref()
             .ok_or_else(|| "System BlueZ bus unavailable".to_string())?;
-        ble.set_charge_limit(policy).await?;
-        self.poll_once(true).await;
-        Ok(self.state_json())
+        let result = ble.set_charge_limit(policy).await;
+        self.poll_once(result.is_ok()).await;
+        result.map(|_| self.state_json())
     }
 
     async fn stop_charging(&self) -> Result<String, String> {
@@ -198,9 +198,9 @@ impl DaemonCore {
             .ble
             .as_ref()
             .ok_or_else(|| "System BlueZ bus unavailable".to_string())?;
-        ble.stop_charging().await?;
-        self.poll_once(true).await;
-        Ok(self.state_json())
+        let result = ble.stop_charging().await;
+        self.poll_once(result.is_ok()).await;
+        result.map(|_| self.state_json())
     }
 
     async fn set_notifications(&self, enabled: bool) -> bool {
