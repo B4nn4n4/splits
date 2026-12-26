@@ -1,9 +1,10 @@
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::PrivateBus;
-use common::bluez::{FakeBluez, Reply};
+use common::bluez::{Attribute, FakeBluez, Reply};
 use splits::ble::BluezBackend;
 use splits::protocol::{
     BAS_BLS_UUID, BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, SPLIT_BATTERY_PEER_UUID,
@@ -21,6 +22,14 @@ fn limit_status(flags: u8) -> Reply {
     status[20] = 0x80;
     status[21] = flags;
     Reply::Value(status)
+}
+
+async fn hatsu_control(bluez: &FakeBluez) -> Arc<Attribute> {
+    bluez
+        .device("Hatsu", "AA:BB:CC:DD:EE:01")
+        .await
+        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
+        .await
 }
 
 #[tokio::test]
@@ -386,13 +395,21 @@ async fn poll_deadline_can_cut_short_a_descriptor_read() {
         .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![75]))
         .await;
     let desc = keyboard
-        .descriptor(&left, CPF_DESCRIPTOR_UUID, Reply::Hang)
+        .descriptor(
+            &left,
+            CPF_DESCRIPTOR_UUID,
+            Reply::Value(vec![4, 0, 0xAD, 0x27, 1, 0, 0]),
+        )
         .await;
+    // Both reads individually fit the call timeout. Together they exceed the poll deadline.
+    left.set_read_delay(Duration::from_millis(200));
+    desc.set_read_delay(Duration::from_millis(200));
     let right = keyboard.characteristic(BAS_LEVEL_UUID, Reply::Hang).await;
     keyboard
         .descriptor(&right, CPF_DESCRIPTOR_UUID, Reply::Hang)
         .await;
-    let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(LONG, SHORT);
+    let backend = BluezBackend::new(bus.connect().await, String::new())
+        .with_timeouts(Duration::from_millis(300), Duration::from_millis(350));
     let state = timeout(GUARD, backend.poll())
         .await
         .expect("poll exceeded its deadline")
@@ -405,10 +422,7 @@ async fn poll_deadline_can_cut_short_a_descriptor_read() {
 async fn a_write_timeout_reports_an_uncertain_result_and_never_retries() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
-    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
-    let ctrl = keyboard
-        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
-        .await;
+    let ctrl = hatsu_control(&bluez).await;
     ctrl.set_write(Reply::Hang);
     let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
     let err = timeout(GUARD, backend.stop_charging())
@@ -423,10 +437,7 @@ async fn a_write_timeout_reports_an_uncertain_result_and_never_retries() {
 async fn limit_checks_saved_policy_effective_bit_and_storage_error() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
-    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
-    let ctrl = keyboard
-        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
-        .await;
+    let ctrl = hatsu_control(&bluez).await;
     let backend = BluezBackend::new(bus.connect().await, String::new());
 
     for (policy, flags) in [
@@ -445,13 +456,14 @@ async fn limit_checks_saved_policy_effective_bit_and_storage_error() {
         );
     }
 
+    let before = ctrl.writes().len();
     for (policy, flags) in [("default", 0x09), ("off", 0x0c), (" ON ", 0x03)] {
         ctrl.set_read(limit_status(flags));
         let state = backend.set_charge_limit(policy).await.unwrap();
         assert_eq!(state.limit80_effective, Some(flags & 1 != 0));
     }
     assert_eq!(
-        &ctrl.writes()[6..],
+        &ctrl.writes()[before..],
         [b"limit:\x00", b"limit:\x02", b"limit:\x01"]
     );
 }
@@ -460,10 +472,7 @@ async fn limit_checks_saved_policy_effective_bit_and_storage_error() {
 async fn old_firmware_supports_stop_but_never_gets_a_limit_write() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
-    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
-    let ctrl = keyboard
-        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 20]))
-        .await;
+    let ctrl = hatsu_control(&bluez).await;
     let backend = BluezBackend::new(bus.connect().await, String::new());
     for len in [20, 21] {
         ctrl.set_read(Reply::Value(vec![0; len]));
@@ -479,10 +488,7 @@ async fn old_firmware_supports_stop_but_never_gets_a_limit_write() {
 async fn limit_does_not_interrupt_an_existing_save() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
-    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
-    let ctrl = keyboard
-        .characteristic(HATSU_CONTROL_UUID, limit_status(0x10))
-        .await;
+    let ctrl = hatsu_control(&bluez).await;
     ctrl.queue_reads([limit_status(0x10), limit_status(0x03)]);
     let backend = BluezBackend::new(bus.connect().await, String::new());
     let err = backend.set_charge_limit("on").await.unwrap_err();
@@ -494,10 +500,7 @@ async fn limit_does_not_interrupt_an_existing_save() {
 async fn limit_retries_stale_samples_and_waits_for_flash_without_repeating_the_write() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
-    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
-    let ctrl = keyboard
-        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
-        .await;
+    let ctrl = hatsu_control(&bluez).await;
     ctrl.queue_reads([
         Reply::Error("Stale sample"),
         limit_status(0x20), // an older storage error can be repaired by a new save
@@ -514,22 +517,39 @@ async fn limit_retries_stale_samples_and_waits_for_flash_without_repeating_the_w
 }
 
 #[tokio::test]
-async fn failed_limit_verification_does_not_claim_a_pending_save() {
+async fn limit_verification_distinguishes_unreadable_status_from_a_pending_save() {
     let bus = PrivateBus::start();
     let bluez = FakeBluez::start(&bus).await;
-    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
-    let ctrl = keyboard
-        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
-        .await;
+    let ctrl = hatsu_control(&bluez).await;
     let backend = BluezBackend::new(bus.connect().await, String::new()).with_timeouts(SHORT, LONG);
-    ctrl.queue_reads([limit_status(0), Reply::Hang]);
-    let err = timeout(GUARD, backend.set_charge_limit("default"))
-        .await
-        .expect("verification hung")
-        .unwrap_err();
-    assert!(
-        err.contains("timed out") && !err.contains("pending"),
-        "{err}"
-    );
-    assert_eq!(ctrl.writes(), [b"limit:\x00"]);
+    for (reply, expected) in [
+        (Reply::Hang, "timed out"),
+        (Reply::Error("Stale sample"), "Could not read"),
+        (limit_status(0x10), "still pending"),
+    ] {
+        ctrl.queue_reads([limit_status(0), reply]);
+        let err = timeout(GUARD, backend.set_charge_limit("default"))
+            .await
+            .expect("verification hung")
+            .unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+    assert_eq!(ctrl.writes(), [b"limit:\x00"; 3]);
+}
+
+#[tokio::test]
+async fn limit_rejects_bad_input_and_propagates_a_refused_write_without_retrying() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let ctrl = hatsu_control(&bluez).await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+    assert!(backend.set_charge_limit("invalid").await.is_err());
+    assert!(ctrl.writes().is_empty());
+    assert_eq!(ctrl.reads(), 0);
+
+    ctrl.set_write(Reply::Error("Not Authorized"));
+    let err = backend.set_charge_limit("on").await.unwrap_err();
+    assert!(err.contains("Not Authorized"), "{err}");
+    assert_eq!(ctrl.writes(), [b"limit:\x01"]);
+    assert_eq!(ctrl.reads(), 1);
 }

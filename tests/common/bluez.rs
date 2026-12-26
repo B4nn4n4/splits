@@ -26,6 +26,7 @@ pub struct Attribute {
     uuid: String,
     read: Mutex<Reply>,
     next_reads: Mutex<VecDeque<Reply>>,
+    read_delay: Mutex<Duration>,
     write: Mutex<Reply>,
     reads: AtomicUsize,
     writes: Mutex<Vec<Vec<u8>>>,
@@ -39,6 +40,11 @@ impl Attribute {
     /// Script consecutive ReadValue replies. The last one remains in effect.
     pub fn queue_reads(&self, replies: impl IntoIterator<Item = Reply>) {
         self.next_reads.lock().unwrap().extend(replies);
+    }
+
+    /// Simulate peripheral latency on ReadValue without delaying discovery.
+    pub fn set_read_delay(&self, delay: Duration) {
+        *self.read_delay.lock().unwrap() = delay;
     }
 
     pub fn set_write(&self, reply: Reply) {
@@ -68,6 +74,10 @@ impl Attribute {
             self.set_read(reply);
         }
         let reply = self.read.lock().unwrap().clone();
+        let delay = *self.read_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         answer(reply).await
     }
 
@@ -326,6 +336,7 @@ fn attribute(path: String, uuid: &str, read: Reply) -> Arc<Attribute> {
         uuid: uuid.to_string(),
         read: Mutex::new(read),
         next_reads: Mutex::default(),
+        read_delay: Mutex::default(),
         write: Mutex::new(Reply::Value(Vec::new())),
         reads: AtomicUsize::new(0),
         writes: Mutex::new(Vec::new()),
