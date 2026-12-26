@@ -56,6 +56,11 @@ enum Command {
     Popover,
 }
 
+fn daemon_absent(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::MethodError(name, ..)
+        if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown")
+}
+
 async fn print_snapshot(snapshot: Snapshot, filter: &str) {
     let session = client::session().await.ok();
     let line = snapshot
@@ -147,13 +152,8 @@ async fn main() {
                                 println!("{payload}");
                                 return Ok(());
                             }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                if !msg.contains("ServiceUnknown") && !msg.contains("not provided")
-                                {
-                                    return Err(msg);
-                                }
-                            }
+                            Err(err) if daemon_absent(&err) => {}
+                            Err(err) => return Err(err.to_string()),
                         }
                     }
                 }
@@ -195,13 +195,8 @@ async fn main() {
                                 println!("{payload}");
                                 return Ok(());
                             }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                if !msg.contains("ServiceUnknown") && !msg.contains("not provided")
-                                {
-                                    return Err(msg);
-                                }
-                            }
+                            Err(err) if daemon_absent(&err) => {}
+                            Err(err) => return Err(err.to_string()),
                         }
                     }
                 }

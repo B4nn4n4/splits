@@ -39,6 +39,7 @@ enum FakeDaemon {
     Ready,
     ChangesDuringGet,
     Hung,
+    Reject,
 }
 
 impl FakeDaemon {
@@ -71,14 +72,20 @@ impl FakeDaemon {
     }
 
     fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        if matches!(self, Self::Reject) {
+            return Err(zbus::fdo::Error::Failed("control not provided".into()));
+        }
         match policy.as_str() {
             "on" | "off" | "default" => Ok(json!({"policy": policy}).to_string()),
             _ => Err(zbus::fdo::Error::Failed("invalid policy".into())),
         }
     }
 
-    fn stop_charging(&self) -> String {
-        keyboard()
+    fn stop_charging(&self) -> zbus::fdo::Result<String> {
+        if matches!(self, Self::Reject) {
+            return Err(zbus::fdo::Error::Failed("control not provided".into()));
+        }
+        Ok(keyboard())
     }
 }
 
@@ -375,4 +382,23 @@ async fn watch_fails_if_the_daemon_never_answers_get_state() {
         failure(run(&bus, &["watch"]).await),
         "splits: GetState timed out\n"
     );
+}
+
+#[tokio::test]
+async fn a_daemon_rejection_never_retries_the_write_over_bluez() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon::Reject.serve(&bus).await;
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:02").await;
+    let control = device
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    for args in [&["do", "stop-charging"][..], &["set", "limit80", "off"]] {
+        let out = run(&bus, args).await;
+        assert_eq!(control.writes(), Vec::<Vec<u8>>::new());
+        assert_eq!(
+            failure(out),
+            "splits: org.freedesktop.DBus.Error.Failed: control not provided\n"
+        );
+    }
 }
