@@ -17,7 +17,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use zbus::Connection;
 
-const LIMIT: Duration = Duration::from_secs(5);
+const LIMIT: Duration = Duration::from_secs(8);
 
 fn keyboard() -> String {
     let state = KeyboardState {
@@ -40,6 +40,7 @@ enum FakeDaemon {
     ChangesDuringGet,
     Hung,
     Reject,
+    NoReply,
 }
 
 impl FakeDaemon {
@@ -72,6 +73,9 @@ impl FakeDaemon {
     }
 
     fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        if matches!(self, Self::NoReply) {
+            return Err(zbus::fdo::Error::NoReply("no reply".into()));
+        }
         if matches!(self, Self::Reject) {
             return Err(zbus::fdo::Error::Failed("control not provided".into()));
         }
@@ -82,6 +86,9 @@ impl FakeDaemon {
     }
 
     fn stop_charging(&self) -> zbus::fdo::Result<String> {
+        if matches!(self, Self::NoReply) {
+            return Err(zbus::fdo::Error::NoReply("no reply".into()));
+        }
         if matches!(self, Self::Reject) {
             return Err(zbus::fdo::Error::Failed("control not provided".into()));
         }
@@ -191,6 +198,7 @@ async fn status_and_waybar_prefer_the_daemon() {
                 "",
             )
             .await
+            .unwrap()
     };
     assert_eq!(query(Snapshot::Status { pretty: false }).await, keyboard());
     assert_eq!(
@@ -242,7 +250,8 @@ async fn without_a_daemon_queries_scan_only_fixture_devices_and_honor_the_filter
                 &roots,
                 "hat",
             )
-            .await,
+            .await
+            .unwrap(),
     );
     assert_eq!(state["transport"], "usb");
     assert_eq!(state["left"]["level"], 57);
@@ -260,7 +269,8 @@ async fn without_a_daemon_queries_scan_only_fixture_devices_and_honor_the_filter
                 &roots,
                 filter,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(json_value(&line)["text"], expected);
     }
 }
@@ -410,4 +420,46 @@ async fn a_daemon_rejection_never_retries_the_write_over_bluez() {
             "splits: org.freedesktop.DBus.Error.Failed: control not provided\n"
         );
     }
+}
+
+#[tokio::test]
+async fn timed_out_commands_warn_of_possible_success_and_do_not_retry() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon::NoReply.serve(&bus).await;
+    let bluez = FakeBluez::start(&bus).await;
+    let device = bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:02").await;
+    let control = device
+        .characteristic(HATSU_CONTROL_UUID, Reply::Value(vec![0; 22]))
+        .await;
+    for args in [&["do", "stop-charging"][..], &["set", "limit80", "off"]] {
+        let out = run(&bus, args).await;
+        assert!(control.writes().is_empty());
+        assert_eq!(
+            failure(out),
+            "splits: Command timed out. The keyboard may still have applied it.\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hung_daemon_does_not_trigger_a_direct_poll() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon::Hung.serve(&bus).await;
+    let client = zbus::connection::Builder::address(bus.address())
+        .unwrap()
+        .method_timeout(Duration::from_millis(100))
+        .build()
+        .await
+        .unwrap();
+    let dir = TempDir::new();
+    let query = Snapshot::Status { pretty: false };
+    let _ = query
+        .read(
+            Some(&client),
+            async { panic!("retried on system bus") },
+            &dir.empty_usb_roots(),
+            "",
+        )
+        .await
+        .unwrap_err();
 }

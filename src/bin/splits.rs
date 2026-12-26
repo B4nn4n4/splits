@@ -6,7 +6,7 @@ use serde_json::json;
 use zbus::Connection;
 
 use splits::ble::BluezBackend;
-use splits::cli::Snapshot;
+use splits::cli::{Snapshot, optional_reply};
 use splits::client;
 use splits::protocol::{KeyboardState, format_waybar_payload};
 use splits::usb::UsbRoots;
@@ -56,17 +56,36 @@ enum Command {
     Popover,
 }
 
-fn daemon_absent(err: &zbus::Error) -> bool {
-    matches!(err, zbus::Error::MethodError(name, ..)
-        if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown")
+async fn hardware_command(
+    method: &str,
+    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+) -> Result<Option<String>, String> {
+    let Ok(bus) = client::session().await else {
+        return Ok(None);
+    };
+    let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
+    optional_reply(proxy.call(method, body).await).map_err(|err| {
+        if client::timed_out(&err) {
+            client::TIMEOUT_WARNING.into()
+        } else {
+            err.to_string()
+        }
+    })
 }
 
-async fn print_snapshot(snapshot: Snapshot, filter: &str) {
+async fn print_snapshot(snapshot: Snapshot, filter: &str) -> Result<(), String> {
     let session = client::session().await.ok();
     let line = snapshot
-        .read(session.as_ref(), Connection::system(), &UsbRoots::default(), filter)
-        .await;
+        .read(
+            session.as_ref(),
+            Connection::system(),
+            &UsbRoots::default(),
+            filter,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     println!("{line}");
+    Ok(())
 }
 
 fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) -> io::Result<()> {
@@ -84,9 +103,7 @@ fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) -> io::Result
 
 async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> {
     let bus = client::session().await.map_err(|e| e.to_string())?;
-    let proxy = client::proxy(&bus)
-        .await
-        .map_err(|e| e.to_string())?;
+    let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
     // Queue changes from the daemon while the initial snapshot is in flight.
     let stream = proxy
         .receive_signal("StateChanged")
@@ -110,19 +127,13 @@ async fn main() {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.cmd {
         Command::Status { pretty, filter } => {
-            print_snapshot(Snapshot::Status { pretty }, &filter).await;
-            Ok(())
+            print_snapshot(Snapshot::Status { pretty }, &filter).await
         }
         Command::Watch => cmd_watch(false, false).await,
         Command::Refresh => async {
             let bus = client::session().await.map_err(|e| e.to_string())?;
-            let proxy = client::proxy(&bus)
-                .await
-                .map_err(|e| e.to_string())?;
-            let payload: String = proxy
-                .call("Refresh", &())
-                .await
-                .map_err(|e| e.to_string())?;
+            let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
+            let payload = client::refresh(&proxy).await.map_err(|e| e.to_string())?;
             println!("{payload}");
             Ok(())
         }
@@ -135,27 +146,14 @@ async fn main() {
             if watch {
                 cmd_watch(true, show_disconnected).await
             } else {
-                print_snapshot(Snapshot::Waybar { show_disconnected }, &filter).await;
-                Ok(())
+                print_snapshot(Snapshot::Waybar { show_disconnected }, &filter).await
             }
         }
         Command::Set { key, value } => match key.as_str() {
             "limit80" => async {
-                if let Ok(bus) = client::session().await {
-                    if let Ok(proxy) = client::proxy(&bus).await
-                    {
-                        match proxy
-                            .call::<_, _, String>("SetChargeLimit", &(value.clone(),))
-                            .await
-                        {
-                            Ok(payload) => {
-                                println!("{payload}");
-                                return Ok(());
-                            }
-                            Err(err) if daemon_absent(&err) => {}
-                            Err(err) => return Err(err.to_string()),
-                        }
-                    }
+                if let Some(payload) = hardware_command("SetChargeLimit", &(&value,)).await? {
+                    println!("{payload}");
+                    return Ok(());
                 }
                 let sys_bus = Connection::system().await.map_err(|e| e.to_string())?;
                 let ctrl = BluezBackend::new(sys_bus, String::new())
@@ -172,9 +170,7 @@ async fn main() {
                     _ => return Err(format!("Expected true/false, got {value:?}")),
                 };
                 let bus = client::session().await.map_err(|e| e.to_string())?;
-                let proxy = client::proxy(&bus)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
                 let res: bool = proxy
                     .call("SetNotifications", &(enabled,))
                     .await
@@ -187,18 +183,9 @@ async fn main() {
         },
         Command::Do { action } => match action.as_str() {
             "stop-charging" => async {
-                if let Ok(bus) = client::session().await {
-                    if let Ok(proxy) = client::proxy(&bus).await
-                    {
-                        match proxy.call::<_, _, String>("StopCharging", &()).await {
-                            Ok(payload) => {
-                                println!("{payload}");
-                                return Ok(());
-                            }
-                            Err(err) if daemon_absent(&err) => {}
-                            Err(err) => return Err(err.to_string()),
-                        }
-                    }
+                if let Some(payload) = hardware_command("StopCharging", &()).await? {
+                    println!("{payload}");
+                    return Ok(());
                 }
                 let sys_bus = Connection::system().await.map_err(|e| e.to_string())?;
                 BluezBackend::new(sys_bus, String::new())

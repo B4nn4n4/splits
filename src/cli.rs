@@ -15,16 +15,19 @@ pub enum Snapshot {
 }
 
 impl Snapshot {
-    /// Only connect to BlueZ and scan USB if the daemon could not supply a snapshot.
+    /// Only connect to BlueZ and scan USB when the daemon isn't running.
     pub async fn read(
         &self,
         session: Option<&Connection>,
         system: impl Future<Output = zbus::Result<Connection>>,
         roots: &UsbRoots,
         filter: &str,
-    ) -> String {
+    ) -> zbus::Result<String> {
         let raw = match session {
-            Some(bus) => daemon_get_state(bus).await.ok(),
+            Some(bus) => {
+                let proxy = client::proxy(bus).await?;
+                optional_reply(client::get_state(&proxy).await)?
+            }
             None => None,
         };
         let raw = match raw {
@@ -34,7 +37,7 @@ impl Snapshot {
                 serde_json::to_string(&state).unwrap()
             }
         };
-        match self {
+        Ok(match self {
             Self::Status { pretty: false } => raw,
             Self::Status { pretty: true } => serde_json::from_str::<serde_json::Value>(&raw)
                 .and_then(|v| serde_json::to_string_pretty(&v))
@@ -43,7 +46,7 @@ impl Snapshot {
                 let state = serde_json::from_str(&raw).unwrap_or_default();
                 format_waybar_payload(&state, *show_disconnected).to_string()
             }
-        }
+        })
     }
 }
 
@@ -62,7 +65,14 @@ async fn direct_poll(system: Option<Connection>, roots: &UsbRoots, filter: &str)
     merge_keyboard_states(ble_state, usb_state, true, 20, now)
 }
 
-async fn daemon_get_state(bus: &Connection) -> zbus::Result<String> {
-    let proxy = client::proxy(bus).await?;
-    client::get_state(&proxy).await
+/// A lost reply is not evidence that the daemon didn't receive a command.
+pub fn optional_reply(reply: zbus::Result<String>) -> zbus::Result<Option<String>> {
+    match reply {
+        Err(zbus::Error::MethodError(name, ..))
+            if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
+        {
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
 }

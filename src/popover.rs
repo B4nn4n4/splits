@@ -185,7 +185,7 @@ async fn follow_daemon(
     let mut current = snapshot(proxy).await;
     let _ = states.send(current.clone());
     // Trigger an automatic background refresh on open so state is always fresh.
-    let refresh = proxy.call::<_, _, String>("Refresh", &()).fuse();
+    let refresh = client::refresh(proxy).fuse();
     tokio::pin!(refresh);
     // Handle UI actions
     loop {
