@@ -156,11 +156,11 @@ pub async fn run_worker(
             let _ = states.send(state);
         }
     };
+    // Subscribe to StateChanged signals before requesting the initial snapshot.
+    let mut changes = proxy.receive_signal("StateChanged").await?;
     if let Ok(raw) = client::get_state(&proxy).await {
         publish(raw);
     }
-    // Subscribe to StateChanged signals
-    let mut changes = proxy.receive_signal("StateChanged").await?;
     // Trigger an automatic background refresh on open so state is always fresh.
     let refresh = proxy.call::<_, _, String>("Refresh", &()).fuse();
     tokio::pin!(refresh);

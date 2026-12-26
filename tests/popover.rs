@@ -47,6 +47,7 @@ fn keyboard() -> KeyboardState {
 #[derive(Clone, Default)]
 struct FakeDaemon {
     refreshes: Arc<AtomicUsize>,
+    change_during_get: bool,
 }
 
 impl FakeDaemon {
@@ -63,13 +64,19 @@ impl FakeDaemon {
 
 #[zbus::interface(name = "dev.b4nn4n4.Splits1")]
 impl FakeDaemon {
-    fn get_state(&self) -> String {
+    async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> String {
+        if self.change_during_get {
+            emit(conn, &KeyboardState::default()).await;
+        }
         serde_json::to_string(&keyboard()).unwrap()
     }
 
-    fn refresh(&self) -> String {
+    fn refresh(&self) -> zbus::fdo::Result<String> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
-        self.get_state()
+        if self.change_during_get {
+            return Err(zbus::fdo::Error::Failed("refresh unavailable".into()));
+        }
+        Ok(serde_json::to_string(&keyboard()).unwrap())
     }
 
     fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
@@ -296,4 +303,18 @@ async fn worker_refreshes_on_open_and_sends_each_action() {
     assert_eq!(view(&worker.next().await).subtitle, "DISCONNECTED");
     drop(worker.actions);
     timeout(LIMIT, worker.task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_keeps_changes_during_the_initial_snapshot_even_if_refresh_fails() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon {
+        change_during_get: true,
+        ..Default::default()
+    }
+    .serve(&bus)
+    .await;
+    let mut worker = Worker::start(&bus).await;
+    assert_eq!(worker.next().await, keyboard());
+    assert_eq!(worker.next().await, KeyboardState::default());
 }
