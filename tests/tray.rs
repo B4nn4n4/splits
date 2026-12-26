@@ -1,0 +1,217 @@
+mod common;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use common::PrivateBus;
+use futures_util::StreamExt;
+use splits::icon::render_tray_icon;
+use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
+use splits::tray::*;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use zbus::proxy::{Builder, CacheProperties};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{Connection, Proxy};
+
+type Pixmaps = Vec<(i32, i32, Vec<u8>)>;
+type ToolTip = (String, Pixmaps, String, String);
+type Properties = HashMap<String, OwnedValue>;
+type Item = (i32, Properties, Vec<OwnedValue>);
+
+struct Tray {
+    server: Connection,
+    sni: Proxy<'static>,
+    menu: Proxy<'static>,
+    state: Arc<RwLock<KeyboardState>>,
+    pulse: Arc<AtomicBool>,
+    commands: mpsc::UnboundedReceiver<TrayCommand>,
+    _bus: PrivateBus,
+}
+
+impl Tray {
+    async fn new(state: KeyboardState, show_disconnected: bool) -> Self {
+        let bus = PrivateBus::start();
+        let server = bus.connect().await;
+        let client = bus.connect().await;
+        let state = Arc::new(RwLock::new(state));
+        let pulse = Arc::new(AtomicBool::new(true));
+        let (tx, commands) = mpsc::unbounded_channel();
+        let item = StatusNotifierItem::new(
+            state.clone(),
+            tx.clone(),
+            show_disconnected,
+            pulse.clone(),
+            "#abcdef".parse().unwrap(),
+        );
+        let menu = DBusMenu::new(state.clone(), tx);
+        server.object_server().at(SNI_PATH, item).await.unwrap();
+        server.object_server().at(MENU_PATH, menu).await.unwrap();
+
+        // A host reads the properties again after NewIcon, NewStatus, etc.
+        let proxy = |path: &'static str, interface: &'static str| {
+            Builder::<Proxy>::new(&client)
+                .destination(server.unique_name().unwrap().to_owned())
+                .unwrap()
+                .path(path)
+                .unwrap()
+                .interface(interface)
+                .unwrap()
+                .cache_properties(CacheProperties::No)
+                .build()
+        };
+        let sni = proxy("/StatusNotifierItem", "org.kde.StatusNotifierItem")
+            .await
+            .unwrap();
+        let menu = proxy("/MenuBar", "com.canonical.dbusmenu").await.unwrap();
+        Self {
+            server,
+            sni,
+            menu,
+            state,
+            pulse,
+            commands,
+            _bus: bus,
+        }
+    }
+
+    async fn layout(&self, parent: i32, depth: i32, names: &[&str]) -> (u32, Item) {
+        self.menu
+            .call("GetLayout", &(parent, depth, names))
+            .await
+            .unwrap()
+    }
+}
+
+fn charging() -> KeyboardState {
+    let mut state = KeyboardState {
+        connected: true,
+        name: Some("Hatsu Left".into()),
+        model: Some("Hatsu".into()),
+        left: HalfBattery {
+            available: true,
+            level: Some(12),
+            charging: Some(true),
+            ..Default::default()
+        },
+        right: HalfBattery {
+            available: true,
+            level: Some(63),
+            ..Default::default()
+        },
+        charger: HatsuChargerState {
+            supported: true,
+            mode: Some("charging".into()),
+            limit80_effective: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state.refresh_derived();
+    state
+}
+
+#[tokio::test]
+async fn host_reads_live_status_tooltip_and_argb_pixmaps() {
+    let tray = Tray::new(KeyboardState::default(), false).await;
+    let sni = &tray.sni;
+    assert_eq!(
+        sni.get_property::<String>("Category").await.unwrap(),
+        "Hardware"
+    );
+    assert_eq!(sni.get_property::<String>("Id").await.unwrap(), "splits");
+    assert_eq!(
+        sni.get_property::<String>("Status").await.unwrap(),
+        "Passive"
+    );
+    let tooltip: ToolTip = sni.get_property("ToolTip").await.unwrap();
+    assert_eq!(tooltip.2, "ZMK Keyboard");
+    assert_eq!(tooltip.3, "Disconnected");
+    assert!(!sni.get_property::<bool>("ItemIsMenu").await.unwrap());
+    let path: OwnedObjectPath = sni.get_property("Menu").await.unwrap();
+    assert_eq!(path.as_str(), tray.menu.path().as_str());
+    assert_eq!(tray.menu.get_property::<u32>("Version").await.unwrap(), 3);
+
+    *tray.state.write().unwrap() = charging();
+    assert_eq!(
+        sni.get_property::<String>("Status").await.unwrap(),
+        "Active"
+    );
+    assert_eq!(sni.get_property::<String>("Title").await.unwrap(), "Hatsu");
+    let tooltip: ToolTip = sni.get_property("ToolTip").await.unwrap();
+    assert_eq!(tooltip.2, "Hatsu");
+    assert_eq!(tooltip.3, "L 12% · R 63%");
+    let palette = "#abcdef".parse().unwrap();
+    for pulse in [true, false] {
+        tray.pulse.store(pulse, Ordering::Relaxed);
+        let pixmaps: Pixmaps = sni.get_property("IconPixmap").await.unwrap();
+        assert_eq!(
+            pixmaps,
+            [render_tray_icon(&charging(), 32, pulse, &palette)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn activation_and_secondary_activation_send_one_distinct_command_each() {
+    let mut tray = Tray::new(KeyboardState::default(), true).await;
+    let sni = &tray.sni;
+    assert_eq!(
+        sni.get_property::<String>("Status").await.unwrap(),
+        "Active"
+    );
+    sni.call::<_, _, ()>("Activate", &(10, 20)).await.unwrap();
+    sni.call::<_, _, ()>("SecondaryActivate", &(10, 20))
+        .await
+        .unwrap();
+    sni.call::<_, _, ()>("ContextMenu", &(10, 20))
+        .await
+        .unwrap();
+    sni.call::<_, _, ()>("Scroll", &(-1, "vertical"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tray.commands.try_recv(),
+        Ok(TrayCommand::TogglePopover)
+    ));
+    assert!(matches!(tray.commands.try_recv(), Ok(TrayCommand::Refresh)));
+    assert!(tray.commands.is_empty());
+}
+
+#[tokio::test]
+async fn layout_updated_revision_matches_the_new_layout() {
+    let tray = Tray::new(KeyboardState::default(), false).await;
+    let (old, (_, _, children)) = tray.layout(0, -1, &[]).await;
+    let ids = |children: Vec<OwnedValue>| {
+        children
+            .into_iter()
+            .map(|item| Item::try_from(item).unwrap().0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(children), [1, 20, 21, 22]);
+
+    let mut updates = tray.menu.receive_signal("LayoutUpdated").await.unwrap();
+    *tray.state.write().unwrap() = charging();
+    let menu = tray
+        .server
+        .object_server()
+        .interface::<_, DBusMenu>(MENU_PATH)
+        .await
+        .unwrap();
+    let revision = menu.get().await.next_revision();
+    DBusMenu::layout_updated(menu.signal_emitter(), revision, MENU_ID_ROOT)
+        .await
+        .unwrap();
+    let update = timeout(Duration::from_secs(2), updates.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let (published, parent): (u32, i32) = update.body().deserialize().unwrap();
+    let (new, (_, _, children)) = tray.layout(parent, -1, &[]).await;
+    assert_eq!(parent, 0);
+    assert!(new > old);
+    assert_eq!(new, published);
+    assert_eq!(ids(children), [1, 4, 12, 15, 20, 21, 22]);
+}

@@ -314,6 +314,19 @@ mod tests {
     }
 
     #[test]
+    fn popover_preserves_tray_pixels_in_rgba_order() {
+        let mut st = online();
+        st.left.charging = Some(true);
+        st.right.available = false;
+        let (_, _, argb) = render_tray_icon(&st, 36, true, &IconPalette::default());
+        let (w, h, rgba) = render_rgba_icon(&st, 36);
+        assert_eq!((w, h, rgba.len()), (36, 36, 36 * 36 * 4));
+        for (src, dst) in argb.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+            assert_eq!(dst, [src[1], src[2], src[3], src[0]]);
+        }
+    }
+
+    #[test]
     fn parses_hex_colors() {
         let p: IconPalette = "#c0CAf5".parse().unwrap();
         assert_eq!(p.normal, [255, 0xc0, 0xca, 0xf5]);
