@@ -1,86 +1,16 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
 
-use common::TempDir;
+use common::usb::{DESCRIPTOR, UsbFixture, supply};
 use splits::protocol::{
     HalfBattery, KeyboardState, decode_ble_split_battery, merge_keyboard_states,
 };
-use splits::usb::{UsbRoots, scan_usb_keyboards_in};
-
-// usb_battery_report_desc in zmk-config/src/usb_battery.c, with both report IDs expanded.
-const DESCRIPTOR: &[u8] = &[
-    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x06, 0x09, 0x20, 0x15, 0x01, 0x25, 0x65,
-    0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x05, 0x85, 0x09, 0x44, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
-    0x81, 0x02, 0x75, 0x07, 0x81, 0x03, 0x05, 0x0c, 0x09, 0xe2, 0x75, 0x01, 0x81, 0x02, 0x75, 0x07,
-    0x81, 0x03, 0x06, 0x00, 0xff, 0x09, 0x01, 0x85, 0x02, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x03,
-    0xb1, 0x02, 0xc0,
-];
-
-struct Fixture {
-    dir: TempDir,
-    roots: UsbRoots,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let dir = TempDir::new();
-        let roots = UsbRoots {
-            sys_hidraw: dir.path().join("sys/class/hidraw"),
-            dev: dir.path().join("dev"),
-        };
-        fs::create_dir_all(&roots.sys_hidraw).unwrap();
-        fs::create_dir(&roots.dev).unwrap();
-        Self { dir, roots }
-    }
-
-    fn keyboard(&self, port: u8, product: &str) -> PathBuf {
-        let usb = self.dir.path().join(format!("sys/devices/usb1/1-{port}"));
-        fs::create_dir_all(&usb).unwrap();
-        let hub = usb.parent().unwrap();
-        fs::write(hub.join("idVendor"), "1d6b\n").unwrap();
-        fs::write(hub.join("idProduct"), "0002\n").unwrap();
-        fs::write(hub.join("product"), "USB root hub\n").unwrap();
-        fs::write(usb.join("idVendor"), "1d50\n").unwrap();
-        fs::write(usb.join("idProduct"), "615e\n").unwrap();
-        fs::write(usb.join("product"), format!("{product}\n")).unwrap();
-        usb
-    }
-
-    fn interface(&self, usb: &Path, number: u8, minor: u8) -> PathBuf {
-        let port = usb.file_name().unwrap().to_str().unwrap();
-        let iface = usb.join(format!("{port}:1.{number}"));
-        let hid = iface.join(format!("0003:1D50:615E.{minor:04X}"));
-        let name = format!("hidraw{minor}");
-        let raw = hid.join("hidraw").join(&name);
-        fs::create_dir_all(&raw).unwrap();
-        fs::write(iface.join("bInterfaceNumber"), format!("{number:02x}\n")).unwrap();
-        fs::write(hid.join("report_descriptor"), DESCRIPTOR).unwrap();
-        symlink("../..", raw.join("device")).unwrap();
-        symlink(raw, self.roots.sys_hidraw.join(&name)).unwrap();
-        // A regular file fails HIDIOCGFEATURE, forcing the power_supply fallback.
-        fs::File::create(self.roots.dev.join(name)).unwrap();
-        hid
-    }
-
-    fn scan(&self, filter: &str) -> Vec<KeyboardState> {
-        scan_usb_keyboards_in(&self.roots.sys_hidraw, &self.roots.dev, filter)
-    }
-}
-
-fn supply(hid: &Path, name: &str, capacity: &str, status: &str) -> PathBuf {
-    let path = hid.join("power_supply").join(name);
-    fs::create_dir_all(&path).unwrap();
-    fs::write(path.join("capacity"), format!("{capacity}\n")).unwrap();
-    fs::write(path.join("status"), format!("{status}\n")).unwrap();
-    path
-}
+use splits::usb::scan_usb_keyboards_in;
 
 #[test]
 fn groups_by_usb_device_and_orders_halves_by_interface() {
-    let f = Fixture::new();
+    let f = UsbFixture::new();
     let first = f.keyboard(1, "Hatsu Left");
     let second = f.keyboard(2, "Hatsu Left");
     let zen = f.keyboard(3, "Corneish Zen");
@@ -114,7 +44,7 @@ fn groups_by_usb_device_and_orders_halves_by_interface() {
 
 #[test]
 fn skips_unrelated_hid_and_incomplete_device_trees() {
-    let f = Fixture::new();
+    let f = UsbFixture::new();
     let usb = f.keyboard(1, "Tractyl");
     let ordinary = f.interface(&usb, 0, 0);
     fs::write(ordinary.join("report_descriptor"), b"\x05\x01\x09\x06").unwrap();
@@ -134,7 +64,7 @@ fn skips_unrelated_hid_and_incomplete_device_trees() {
 
 #[test]
 fn missing_hidraw_and_bad_sysfs_data_do_not_invent_measurements() {
-    let f = Fixture::new();
+    let f = UsbFixture::new();
     let usb = f.keyboard(1, "Tracktyl");
     let left = f.interface(&usb, 1, 3);
     fs::remove_file(f.roots.dev.join("hidraw3")).unwrap();
@@ -158,7 +88,7 @@ fn missing_hidraw_and_bad_sysfs_data_do_not_invent_measurements() {
 
 #[test]
 fn unnamed_keyboards_require_an_empty_filter() {
-    let f = Fixture::new();
+    let f = UsbFixture::new();
     let usb = f.keyboard(1, "Hatsu");
     f.interface(&usb, 1, 0);
     let product = usb.join("product");
@@ -173,7 +103,7 @@ fn unnamed_keyboards_require_an_empty_filter() {
 
 #[test]
 fn cached_right_capacity_cannot_revive_an_explicitly_absent_ble_peer() {
-    let f = Fixture::new();
+    let f = UsbFixture::new();
     let usb = f.keyboard(1, "Hatsu");
     supply(&f.interface(&usb, 1, 0), "left", "78", "Full");
     supply(&f.interface(&usb, 2, 1), "right", "8", "Discharging");
@@ -202,7 +132,7 @@ async fn unplug_during_capacity_read_does_not_hide_the_next_keyboard() {
     use std::process::Command;
     use std::time::Duration;
 
-    let f = Fixture::new();
+    let f = UsbFixture::new();
     let unplug = f.keyboard(1, "Hatsu");
     let left = f.interface(&unplug, 1, 0);
     supply(&left, "left", "37", "Charging");

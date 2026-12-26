@@ -15,6 +15,7 @@ use splits::usb::UsbRoots;
 use zbus::Connection;
 
 pub mod bluez;
+pub mod usb;
 
 /// A directory that is removed when dropped.
 pub struct TempDir(PathBuf);

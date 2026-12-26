@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::bluez::{Attribute, FakeBluez, FakeDevice, Reply};
+use common::usb::{UsbFixture, supply};
 use common::{PrivateBus, TempDir, eventually};
 use futures_util::StreamExt;
 use splits::daemon::{self, DaemonConfig};
@@ -21,7 +22,7 @@ use splits::tray::{
 use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::time::{sleep, timeout};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 const LIMIT: Duration = Duration::from_secs(3);
@@ -211,6 +212,67 @@ async fn scan_updates_do_not_poll_the_keyboard() {
 }
 
 #[tokio::test]
+async fn strangers_found_and_dropped_by_a_scan_do_not_poll_the_keyboard() {
+    let f = Fixture::new().await;
+    let (_, level) = f.zen(Reply::Value(vec![52])).await;
+    let api = f.start().await;
+    wait_for_level(&api, 52).await;
+    // BlueZ announces every advertiser in range during a scan, then forgets it.
+    let stranger = ObjectPath::from_static_str_unchecked("/org/bluez/hci0/dev_11_22_33_44_55_66");
+    let device = HashMap::from([
+        ("Connected", Value::from(false)),
+        ("RSSI", Value::from(-80i16)),
+    ]);
+    let added = HashMap::from([
+        ("org.freedesktop.DBus.Properties", HashMap::new()),
+        ("org.bluez.Device1", device),
+    ]);
+    let removed = ["org.freedesktop.DBus.Properties", "org.bluez.Device1"];
+    let manager = "org.freedesktop.DBus.ObjectManager";
+    let bus = &f.bluez.connection;
+    bus.emit_signal(
+        None::<&str>,
+        "/",
+        manager,
+        "InterfacesAdded",
+        &(&stranger, added),
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(850)).await;
+    assert_eq!(level.reads(), 1, "polled for a new stranger");
+    bus.emit_signal(
+        None::<&str>,
+        "/",
+        manager,
+        "InterfacesRemoved",
+        &(&stranger, removed.as_slice()),
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(850)).await;
+    assert_eq!(level.reads(), 1, "polled for a forgotten stranger");
+}
+
+#[tokio::test]
+async fn usb_levels_come_from_the_keyboard_that_is_on_bluetooth() {
+    let mut f = Fixture::new().await;
+    let usb = UsbFixture::new();
+    let zen = usb.interface(&usb.keyboard(1, "Corneish Zen"), 1, 0);
+    supply(&zen, "left", "92", "Discharging");
+    let hatsu = usb.interface(&usb.keyboard(2, "Hatsu Left"), 1, 1);
+    supply(&hatsu, "left", "27", "Charging");
+    f.config.usb_roots = usb.roots.clone();
+    f.hatsu().await;
+    let api = f.start().await;
+    wait_for_level(&api, 27).await;
+    let state = get_state(&api).await;
+    assert_eq!(state.transport, "usb+ble");
+    assert_eq!(state.model.as_deref(), Some("Hatsu"));
+    assert!(state.charger.supported);
+}
+
+#[tokio::test]
 async fn discovers_new_objects_and_repolls_on_relevant_property_changes() {
     let f = Fixture::new().await;
     let api = f.start().await;
@@ -256,7 +318,7 @@ async fn discovers_new_objects_and_repolls_on_relevant_property_changes() {
             "org.freedesktop.DBus.ObjectManager",
             "InterfacesRemoved",
             &(
-                zbus::zvariant::ObjectPath::try_from(keyboard.path.as_str()).unwrap(),
+                ObjectPath::try_from(keyboard.path.as_str()).unwrap(),
                 ["org.bluez.Battery1"].as_slice(),
             ),
         )

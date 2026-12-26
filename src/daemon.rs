@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::Value;
+use zbus::zvariant::{ObjectPath, Value};
 use zbus::{Connection, MatchRule, MessageStream, interface};
 
 use crate::ble::{BLUEZ_BUS, BluezBackend};
@@ -173,7 +173,6 @@ impl DaemonCore {
         })
         .await
         .unwrap_or_default();
-        let usb_state = usb_list.into_iter().next();
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -185,7 +184,7 @@ impl DaemonCore {
             let mut state = self.state.write().unwrap();
             *state = merge_keyboard_states(
                 ble_state,
-                usb_state,
+                usb_list,
                 state.notifications_enabled,
                 self.low_threshold,
                 now,
@@ -320,12 +319,36 @@ impl SplitsApi {
 }
 
 fn bluez_changed(msg: &zbus::Message) -> bool {
+    // A scan adds and removes a bare Device1 for every advertiser in range. Only a
+    // connected device, its battery and GATT objects or an adapter can matter here.
+    let relevant = |iface: &str| {
+        matches!(
+            iface,
+            "org.bluez.Adapter1"
+                | "org.bluez.Battery1"
+                | "org.bluez.GattService1"
+                | "org.bluez.GattCharacteristic1"
+                | "org.bluez.GattDescriptor1"
+        )
+    };
     let header = msg.header();
+    let body = msg.body();
     match header.member().map(|m| m.as_str()) {
-        Some("InterfacesAdded" | "InterfacesRemoved") => true,
+        Some("InterfacesAdded") => {
+            type Interfaces<'a> = HashMap<&'a str, HashMap<&'a str, Value<'a>>>;
+            let Ok((_, added)) = body.deserialize::<(ObjectPath<'_>, Interfaces<'_>)>() else {
+                return false;
+            };
+            added.iter().any(|(iface, props)| {
+                let connected = props.get("Connected") == Some(&Value::from(true));
+                relevant(iface) || (*iface == "org.bluez.Device1" && connected)
+            })
+        }
+        Some("InterfacesRemoved") => body
+            .deserialize::<(ObjectPath<'_>, Vec<&str>)>()
+            .is_ok_and(|(_, removed)| removed.into_iter().any(relevant)),
         Some("PropertiesChanged") => {
             // BlueZ also reports Value after every GATT read, including our own.
-            let body = msg.body();
             let Ok((iface, changed, invalidated)) =
                 body.deserialize::<(&str, HashMap<&str, Value<'_>>, Vec<&str>)>()
             else {
@@ -379,13 +402,12 @@ async fn watch_tray(bus: Connection) -> zbus::Result<()> {
     let mut owners = dbus
         .receive_name_owner_changed_with_args(&[(0, SNW_BUS)])
         .await?;
-    let register = || timeout(SESSION_TIMEOUT, register_tray_item(&bus, unique.as_str()));
-    let _ = register().await;
+    register_tray_item(&bus, unique.as_str()).await;
 
     // Re-register if StatusNotifierWatcher restarts (e.g. Waybar reload)
     while let Some(signal) = owners.next().await {
         if signal.args().is_ok_and(|args| args.new_owner().is_some()) {
-            let _ = register().await;
+            register_tray_item(&bus, unique.as_str()).await;
         }
     }
     Ok(())
