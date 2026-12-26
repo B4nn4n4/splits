@@ -321,8 +321,8 @@ mod tests {
         let (_, _, argb) = render_tray_icon(&st, 36, true, &IconPalette::default());
         let (w, h, rgba) = render_rgba_icon(&st, 36);
         assert_eq!((w, h, rgba.len()), (36, 36, 36 * 36 * 4));
-        for (src, dst) in argb.chunks_exact(4).zip(rgba.chunks_exact(4)) {
-            assert_eq!(dst, [src[1], src[2], src[3], src[0]]);
+        for (&[a, r, g, b], dst) in argb.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
+            assert_eq!(*dst, [r, g, b, a]);
         }
     }
 

@@ -21,6 +21,15 @@ type ToolTip = (String, Pixmaps, String, String);
 type Properties = HashMap<String, OwnedValue>;
 type Item = (i32, Properties, Vec<OwnedValue>);
 
+async fn host_connection(bus: &PrivateBus) -> Connection {
+    zbus::connection::Builder::address(bus.address())
+        .unwrap()
+        .method_timeout(Duration::from_secs(3))
+        .build()
+        .await
+        .unwrap()
+}
+
 struct Tray {
     server: Connection,
     sni: Proxy<'static>,
@@ -34,8 +43,6 @@ struct Tray {
 impl Tray {
     async fn new(state: KeyboardState, show_disconnected: bool) -> Self {
         let bus = PrivateBus::start();
-        let server = bus.connect().await;
-        let client = bus.connect().await;
         let state = Arc::new(RwLock::new(state));
         let pulse = Arc::new(AtomicBool::new(true));
         let (tx, commands) = mpsc::unbounded_channel();
@@ -47,8 +54,17 @@ impl Tray {
             "#abcdef".parse().unwrap(),
         );
         let menu = DBusMenu::new(state.clone(), tx);
-        server.object_server().at(SNI_PATH, item).await.unwrap();
-        server.object_server().at(MENU_PATH, menu).await.unwrap();
+        // serve_at waits for dispatch to start before the host's first method call.
+        let server = zbus::connection::Builder::address(bus.address())
+            .unwrap()
+            .serve_at(SNI_PATH, item)
+            .unwrap()
+            .serve_at(MENU_PATH, menu)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = host_connection(&bus).await;
 
         // A host reads the properties again after NewIcon, NewStatus, etc.
         let proxy = |path: &'static str, interface: &'static str| {
@@ -181,39 +197,22 @@ async fn activation_and_secondary_activation_send_one_distinct_command_each() {
 }
 
 #[tokio::test]
-async fn layout_updated_revision_matches_the_new_layout() {
+async fn menu_shows_only_current_charger_actions() {
     let tray = Tray::new(KeyboardState::default(), false).await;
-    let (old, (_, _, children)) = tray.layout(0, -1, &[]).await;
-    let ids = |children: Vec<OwnedValue>| {
+    let ids = async || {
+        let (_, (_, _, children)) = tray.layout(0, -1, &[]).await;
         children
             .into_iter()
             .map(|item| Item::try_from(item).unwrap().0)
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(children), [1, 20, 21, 22]);
-
-    let mut updates = tray.menu.receive_signal("LayoutUpdated").await.unwrap();
+    assert_eq!(ids().await, [1, 20, 21, 22]);
     *tray.state.write().unwrap() = charging();
-    let menu = tray
-        .server
-        .object_server()
-        .interface::<_, DBusMenu>(MENU_PATH)
-        .await
-        .unwrap();
-    let revision = menu.get().await.next_revision();
-    DBusMenu::layout_updated(menu.signal_emitter(), revision, MENU_ID_ROOT)
-        .await
-        .unwrap();
-    let update = timeout(Duration::from_secs(2), updates.next())
-        .await
-        .unwrap()
-        .unwrap();
-    let (published, parent): (u32, i32) = update.body().deserialize().unwrap();
-    let (new, (_, _, children)) = tray.layout(parent, -1, &[]).await;
-    assert_eq!(parent, 0);
-    assert!(new > old);
-    assert_eq!(new, published);
-    assert_eq!(ids(children), [1, 4, 12, 15, 20, 21, 22]);
+    assert_eq!(ids().await, [1, 4, 12, 15, 20, 21, 22]);
+    tray.state.write().unwrap().charger.can_stop = false;
+    assert_eq!(ids().await, [1, 4, 12, 20, 21, 22]);
+    tray.state.write().unwrap().charger.supported = false;
+    assert_eq!(ids().await, [1, 20, 21, 22]);
 }
 
 #[tokio::test]
@@ -527,7 +526,7 @@ async fn a_hung_watcher_cannot_block_daemon_tray_commands() {
     use splits::daemon::{self, DaemonConfig};
 
     let bus = PrivateBus::start();
-    let host = bus.connect().await;
+    let host = host_connection(&bus).await;
     let mut requests = watcher(&host, true).await;
     let session = bus.connect().await;
     let dir = TempDir::new();
@@ -551,18 +550,26 @@ async fn a_hung_watcher_cannot_block_daemon_tray_commands() {
     let menu = Proxy::new(&host, service, "/MenuBar", "com.canonical.dbusmenu")
         .await
         .unwrap();
+    let alerts = async || {
+        let (revision, (_, props, _)): (u32, Item) = menu
+            .call("GetLayout", &(21, 0, vec!["toggle-state"]))
+            .await
+            .unwrap();
+        (revision, i32::try_from(&props["toggle-state"]).unwrap())
+    };
+    let (old, checked) = alerts().await;
+    assert_eq!(checked, 1);
     let mut updates = menu.receive_signal("LayoutUpdated").await.unwrap();
     menu.call::<_, _, ()>("Event", &event(21, "clicked"))
         .await
         .unwrap();
-    timeout(limit, updates.next())
+    let update = timeout(limit, updates.next())
         .await
         .expect("daemon never handled the click")
         .unwrap();
-    let checked: OwnedValue = menu
-        .call("GetProperty", &(21, "toggle-state"))
-        .await
-        .unwrap();
-    assert_eq!(i32::try_from(checked).unwrap(), 0);
+    let (published, parent): (u32, i32) = update.body().deserialize().unwrap();
+    assert_eq!(parent, 0);
+    assert!(published > old);
+    assert_eq!(alerts().await, (published, 0));
     daemon.abort();
 }
