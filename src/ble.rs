@@ -381,8 +381,14 @@ impl BluezBackend {
             if let Some(raw) = raw {
                 if let Some(ctrl) = decode_hatsu_control(&raw) {
                     if ctrl.limit80_pending != Some(true) {
+                        let effective = match expected.as_str() {
+                            "on" => Some(true),
+                            "off" => Some(false),
+                            _ => ctrl.limit80_default,
+                        };
                         if ctrl.limit80_save_error == Some(true)
                             || ctrl.limit80_policy.as_deref() != Some(expected.as_str())
+                            || ctrl.limit80_effective != effective
                         {
                             return Err("Could not verify saved 80% charging policy".to_string());
                         }

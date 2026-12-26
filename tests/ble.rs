@@ -15,6 +15,14 @@ const GUARD: Duration = Duration::from_secs(1);
 const SHORT: Duration = Duration::from_millis(150);
 const LONG: Duration = Duration::from_secs(3);
 
+fn limit_status(flags: u8) -> Reply {
+    let mut status = vec![0; 22];
+    status[19] = 1;
+    status[20] = 0x80;
+    status[21] = flags;
+    Reply::Value(status)
+}
+
 #[tokio::test]
 async fn a_single_battery_level_needs_a_matching_filter_or_another_zmk_hint() {
     let bus = PrivateBus::start();
@@ -409,4 +417,41 @@ async fn a_write_timeout_reports_an_uncertain_result_and_never_retries() {
         .unwrap_err();
     assert!(err.contains("timed out") && err.contains("may"), "{err}");
     assert_eq!(ctrl.writes(), [b"stop"]);
+}
+
+#[tokio::test]
+async fn limit_checks_saved_policy_effective_bit_and_storage_error() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Hatsu", "AA:BB:CC:DD:EE:01").await;
+    let ctrl = keyboard
+        .characteristic(HATSU_CONTROL_UUID, limit_status(0))
+        .await;
+    let backend = BluezBackend::new(bus.connect().await, String::new());
+
+    for (policy, flags) in [
+        ("on", 0x02),      // saved on, ineffective
+        ("off", 0x05),     // saved off, still effective
+        ("default", 0x08), // build default on, ineffective
+        ("default", 0x01), // build default off, effective
+        ("on", 0x09),      // effective, but policy is still default
+        ("on", 0x23),      // storage error
+    ] {
+        ctrl.set_read(limit_status(flags));
+        let result = backend.set_charge_limit(policy).await;
+        assert!(
+            result.is_err(),
+            "{policy} with flags {flags:#04x} was accepted"
+        );
+    }
+
+    for (policy, flags) in [("default", 0x09), ("off", 0x0c), (" ON ", 0x03)] {
+        ctrl.set_read(limit_status(flags));
+        let state = backend.set_charge_limit(policy).await.unwrap();
+        assert_eq!(state.limit80_effective, Some(flags & 1 != 0));
+    }
+    assert_eq!(
+        &ctrl.writes()[6..],
+        [b"limit:\x00", b"limit:\x02", b"limit:\x01"]
+    );
 }
