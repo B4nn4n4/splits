@@ -6,10 +6,10 @@ use serde_json::json;
 use zbus::Connection;
 
 use splits::ble::BluezBackend;
-use splits::cli::{Snapshot, daemon_get_state};
+use splits::cli::Snapshot;
+use splits::client;
 use splits::protocol::{KeyboardState, format_waybar_payload};
 use splits::usb::UsbRoots;
-use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 #[derive(Parser, Debug)]
 #[command(name = "splits", about = "CLI for ZMK split keyboards")]
@@ -57,7 +57,7 @@ enum Command {
 }
 
 async fn print_snapshot(snapshot: Snapshot, filter: &str) {
-    let session = Connection::session().await.ok();
+    let session = client::session().await.ok();
     let line = snapshot
         .read(session.as_ref(), Connection::system(), &UsbRoots::default(), filter)
         .await;
@@ -78,8 +78,8 @@ fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) -> io::Result
 }
 
 async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> {
-    let bus = Connection::session().await.map_err(|e| e.to_string())?;
-    let proxy = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME)
+    let bus = client::session().await.map_err(|e| e.to_string())?;
+    let proxy = client::proxy(&bus)
         .await
         .map_err(|e| e.to_string())?;
     // Queue changes from the daemon while the initial snapshot is in flight.
@@ -87,7 +87,7 @@ async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> 
         .receive_signal("StateChanged")
         .await
         .map_err(|e| e.to_string())?;
-    let initial = daemon_get_state(&bus).await.map_err(|e| e.to_string())?;
+    let initial = client::get_state(&proxy).await.map_err(|e| e.to_string())?;
     let changes = stream.filter_map(|msg| std::future::ready(msg.body().deserialize::<String>().ok()));
     let mut lines = futures_util::stream::iter([initial]).chain(changes);
     while let Some(payload) = lines.next().await {
@@ -110,8 +110,8 @@ async fn main() {
         }
         Command::Watch => cmd_watch(false, false).await,
         Command::Refresh => async {
-            let bus = Connection::session().await.map_err(|e| e.to_string())?;
-            let proxy = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME)
+            let bus = client::session().await.map_err(|e| e.to_string())?;
+            let proxy = client::proxy(&bus)
                 .await
                 .map_err(|e| e.to_string())?;
             let payload: String = proxy
@@ -136,8 +136,8 @@ async fn main() {
         }
         Command::Set { key, value } => match key.as_str() {
             "limit80" => async {
-                if let Ok(bus) = Connection::session().await {
-                    if let Ok(proxy) = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await
+                if let Ok(bus) = client::session().await {
+                    if let Ok(proxy) = client::proxy(&bus).await
                     {
                         match proxy
                             .call::<_, _, String>("SetChargeLimit", &(value.clone(),))
@@ -171,8 +171,8 @@ async fn main() {
                     "false" | "0" | "off" => false,
                     _ => return Err(format!("Expected true/false, got {value:?}")),
                 };
-                let bus = Connection::session().await.map_err(|e| e.to_string())?;
-                let proxy = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME)
+                let bus = client::session().await.map_err(|e| e.to_string())?;
+                let proxy = client::proxy(&bus)
                     .await
                     .map_err(|e| e.to_string())?;
                 let res: bool = proxy
@@ -187,8 +187,8 @@ async fn main() {
         },
         Command::Do { action } => match action.as_str() {
             "stop-charging" => async {
-                if let Ok(bus) = Connection::session().await {
-                    if let Ok(proxy) = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await
+                if let Ok(bus) = client::session().await {
+                    if let Ok(proxy) = client::proxy(&bus).await
                     {
                         match proxy.call::<_, _, String>("StopCharging", &()).await {
                             Ok(payload) => {

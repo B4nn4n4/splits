@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zbus::Connection;
 
 use crate::ble::BluezBackend;
+use crate::client;
 use crate::protocol::{KeyboardState, format_waybar_payload, merge_keyboard_states};
 use crate::usb::{UsbRoots, scan_usb_keyboards_in};
-use crate::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 pub enum Snapshot {
     Status { pretty: bool },
@@ -62,7 +62,7 @@ async fn direct_poll(system: Option<Connection>, roots: &UsbRoots, filter: &str)
     merge_keyboard_states(ble_state, usb_state, true, 20, now)
 }
 
-pub async fn daemon_get_state(bus: &Connection) -> zbus::Result<String> {
-    let proxy = zbus::Proxy::new(bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await?;
-    proxy.call("GetState", &()).await
+async fn daemon_get_state(bus: &Connection) -> zbus::Result<String> {
+    let proxy = client::proxy(bus).await?;
+    client::get_state(&proxy).await
 }

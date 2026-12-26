@@ -38,6 +38,7 @@ fn keyboard() -> String {
 enum FakeDaemon {
     Ready,
     ChangesDuringGet,
+    Hung,
 }
 
 impl FakeDaemon {
@@ -52,6 +53,9 @@ impl FakeDaemon {
 #[zbus::interface(name = "dev.b4nn4n4.Splits1")]
 impl FakeDaemon {
     async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> String {
+        if matches!(self, Self::Hung) {
+            std::future::pending::<()>().await;
+        }
         if matches!(self, Self::ChangesDuringGet) {
             emit(conn, &disconnected()).await;
         }
@@ -361,4 +365,14 @@ async fn closing_the_watch_pipe_after_one_line_exits_quietly() {
             .unwrap();
         assert_eq!(success(output), "");
     }
+}
+
+#[tokio::test]
+async fn watch_fails_if_the_daemon_never_answers_get_state() {
+    let bus = PrivateBus::start();
+    let _daemon = FakeDaemon::Hung.serve(&bus).await;
+    assert_eq!(
+        failure(run(&bus, &["watch"]).await),
+        "splits: GetState timed out\n"
+    );
 }
