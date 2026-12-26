@@ -152,9 +152,15 @@ impl Action {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Update {
+    pub state: Option<KeyboardState>,
+    pub warning: Option<&'static str>,
+}
+
 pub async fn run_worker(
     bus: &Connection,
-    states: UnboundedSender<Option<KeyboardState>>,
+    states: UnboundedSender<Update>,
     mut actions: UnboundedReceiver<Action>,
 ) -> zbus::Result<()> {
     let proxy = client::proxy(bus).await?;
@@ -177,17 +183,27 @@ pub async fn run_worker(
 
 async fn follow_daemon(
     proxy: &Proxy<'_>,
-    states: &UnboundedSender<Option<KeyboardState>>,
+    states: &UnboundedSender<Update>,
     actions: &mut UnboundedReceiver<Action>,
 ) -> zbus::Result<()> {
     // Subscribe to StateChanged signals before requesting the initial snapshot.
     let mut changes = proxy.receive_signal("StateChanged").await?;
-    let mut current = snapshot(proxy).await;
+    let mut current = Update {
+        state: snapshot(proxy).await,
+        warning: None,
+    };
     let _ = states.send(current.clone());
     // Trigger an automatic background refresh on open so state is always fresh.
     let refresh = client::refresh(proxy).fuse();
     tokio::pin!(refresh);
-    // Handle UI actions
+    // Handle UI actions serially, but keep listening to the daemon during a
+    // slow write. Dropping this stream on an owner change also cancels the wait.
+    let replies = futures_util::stream::unfold(actions, |rx| async move {
+        let action = rx.recv().await?;
+        let hardware = !matches!(action, Action::SetNotifications(_));
+        Some(((hardware, action.send(proxy).await), rx))
+    });
+    tokio::pin!(replies);
     loop {
         let raw = tokio::select! {
             result = &mut refresh => {
@@ -197,14 +213,18 @@ async fn follow_daemon(
                 let Some(message) = message else { return Ok(()) };
                 message.body().deserialize::<String>().ok()
             }
-            action = actions.recv() => {
-                let Some(action) = action else { return Ok(()) };
-                match action.send(proxy).await {
+            reply = replies.next() => {
+                let Some((hardware, result)) = reply else { return Ok(()) };
+                current.warning = None;
+                match result {
                     Ok(raw) => raw,
-                    Err(_) => {
+                    Err(err) => {
                         // GTK moved the switch already. Reapply the daemon's state,
                         // or the last confirmed state if the read also failed.
-                        current = snapshot(proxy).await.or(current);
+                        if hardware && client::timed_out(&err) {
+                            current.warning = Some(client::TIMEOUT_WARNING);
+                        }
+                        current.state = snapshot(proxy).await.or(current.state);
                         let _ = states.send(current.clone());
                         continue;
                     }
@@ -212,7 +232,7 @@ async fn follow_daemon(
             }
         };
         if let Some(state) = raw.and_then(|s| serde_json::from_str::<KeyboardState>(&s).ok()) {
-            current = Some(state);
+            current.state = Some(state);
             let _ = states.send(current.clone());
         }
     }

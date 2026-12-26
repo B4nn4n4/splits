@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use splits::client;
 use splits::icon::render_rgba_icon;
 use splits::protocol::KeyboardState;
-use splits::popover::{self, Action, HalfView};
+use splits::popover::{self, Action, HalfView, Update};
 
 const POPOVER_CSS: &str = r#"
 window.splits-window {
@@ -168,6 +168,7 @@ struct UiWidgets {
     stop_btn: Button,
     notif_switch: Switch,
     notif_sub: Label,
+    warning: Label,
     syncing_switches: Rc<RefCell<bool>>,
 }
 
@@ -227,7 +228,10 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
     img.set_paintable(Some(&tex));
 }
 
-fn apply_state(w: &UiWidgets, st: Option<&KeyboardState>) {
+fn apply_state(w: &UiWidgets, update: &Update) {
+    let st = update.state.as_ref();
+    w.warning.set_text(update.warning.unwrap_or_default());
+    w.warning.set_visible(update.warning.is_some());
     update_header_icon(&w.icon_img, st.unwrap_or(&KeyboardState::default()));
     let view = popover::view(st);
     w.title.set_text(view.title);
@@ -249,7 +253,7 @@ fn apply_state(w: &UiWidgets, st: Option<&KeyboardState>) {
 }
 
 fn spawn_dbus_worker(
-    state_tx: mpsc::UnboundedSender<Option<KeyboardState>>,
+    state_tx: mpsc::UnboundedSender<Update>,
     action_rx: mpsc::UnboundedReceiver<Action>,
 ) {
     std::thread::spawn(move || {
@@ -422,6 +426,14 @@ fn main() {
         notif_row.append(&notif_switch);
         card.append(&notif_row);
 
+        let warning = Label::new(None);
+        warning.add_css_class("splits-toggle-sub");
+        warning.set_xalign(0.0);
+        warning.set_wrap(true);
+        warning.set_max_width_chars(38);
+        warning.set_visible(false);
+        card.append(&warning);
+
         let backdrop = GtkBox::new(Orientation::Vertical, 0);
         backdrop.add_css_class("splits-backdrop");
         backdrop.set_hexpand(true);
@@ -511,6 +523,7 @@ fn main() {
             stop_btn,
             notif_switch,
             notif_sub,
+            warning,
             syncing_switches,
         });
 
@@ -521,10 +534,10 @@ fn main() {
                 return glib::ControlFlow::Break;
             }
             while let Ok(st) = state_rx.try_recv() {
-                apply_state(&widgets_poll, st.as_ref());
+                apply_state(&widgets_poll, &st);
             }
             if state_rx.is_closed() {
-                apply_state(&widgets_poll, None);
+                apply_state(&widgets_poll, &Update::default());
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue

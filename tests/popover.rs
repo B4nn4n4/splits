@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{PrivateBus, eventually};
-use splits::popover::{Action, run_worker, view};
+use splits::popover::{Action, Update, run_worker, view};
 use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::process::Command;
@@ -47,8 +47,10 @@ fn keyboard() -> KeyboardState {
 #[derive(Clone, Default)]
 struct FakeDaemon {
     refreshes: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
     change_during_get: bool,
     reject: bool,
+    hang_on_write: bool,
 }
 
 impl FakeDaemon {
@@ -80,7 +82,11 @@ impl FakeDaemon {
         Ok(serde_json::to_string(&keyboard()).unwrap())
     }
 
-    fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+    async fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.hang_on_write {
+            std::future::pending::<()>().await;
+        }
         if self.reject {
             return Err(zbus::fdo::Error::Failed("write rejected".into()));
         }
@@ -258,13 +264,16 @@ async fn emit(conn: &Connection, state: &KeyboardState) {
 
 struct Worker {
     actions: mpsc::UnboundedSender<Action>,
-    states: mpsc::UnboundedReceiver<Option<KeyboardState>>,
+    states: mpsc::UnboundedReceiver<Update>,
     task: tokio::task::JoinHandle<zbus::Result<()>>,
 }
 
 impl Worker {
     async fn start(bus: &PrivateBus) -> Self {
-        let conn = bus.connect().await;
+        Self::with_connection(bus.connect().await)
+    }
+
+    fn with_connection(conn: Connection) -> Self {
         let (state_tx, states) = mpsc::unbounded_channel();
         let (actions, action_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move { run_worker(&conn, state_tx, action_rx).await });
@@ -280,6 +289,10 @@ impl Worker {
     }
 
     async fn update(&mut self) -> Option<KeyboardState> {
+        self.receive().await.state
+    }
+
+    async fn receive(&mut self) -> Update {
         timeout(LIMIT, self.states.recv())
             .await
             .expect("missing popover update")
@@ -389,4 +402,37 @@ async fn worker_reads_the_replacement_daemon_without_waiting_for_a_signal() {
         replacement.refreshes.load(Ordering::SeqCst) != 0
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_slow_write_does_not_block_updates_and_reports_an_uncertain_result() {
+    let bus = PrivateBus::start();
+    let daemon = FakeDaemon {
+        hang_on_write: true,
+        ..Default::default()
+    };
+    let server = daemon.serve(&bus).await;
+    let conn = zbus::connection::Builder::address(bus.address())
+        .unwrap()
+        .method_timeout(Duration::from_millis(250))
+        .build()
+        .await
+        .unwrap();
+    let mut worker = Worker::with_connection(conn);
+    assert_eq!(worker.next().await, keyboard());
+    assert_eq!(worker.next().await, keyboard());
+    worker.actions.send(Action::SetLimit(true)).unwrap();
+    eventually("write started", LIMIT, async || {
+        daemon.writes.load(Ordering::SeqCst) != 0
+    })
+    .await;
+    emit(&server, &KeyboardState::default()).await;
+    assert_eq!(worker.next().await, KeyboardState::default());
+    let result = worker.receive().await;
+    assert_eq!(
+        result.warning,
+        Some("Command timed out. The keyboard may still have applied it.")
+    );
+    assert_eq!(result.state, Some(keyboard()));
+    assert_eq!(daemon.writes.load(Ordering::SeqCst), 1);
 }
