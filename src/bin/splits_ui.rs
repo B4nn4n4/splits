@@ -1,9 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use gtk4::gdk::{Key, MemoryFormat, MemoryTexture};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -12,17 +10,12 @@ use gtk4::{
     GestureClick, Image, Label, Orientation, ProgressBar, Separator, Switch,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use zbus::{Connection, MatchRule, MessageStream};
+use tokio::sync::mpsc;
 
+use splits::client;
 use splits::icon::render_rgba_icon;
 use splits::protocol::KeyboardState;
-use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
-
-enum UiAction {
-    SetLimit(String),
-    StopCharging,
-    SetNotifications(bool),
-}
+use splits::popover::{self, Action, Daemon, HalfView, Update};
 
 const POPOVER_CSS: &str = r#"
 window.splits-window {
@@ -175,7 +168,9 @@ struct UiWidgets {
     stop_btn: Button,
     notif_switch: Switch,
     notif_sub: Label,
+    warning: Label,
     syncing_switches: Rc<RefCell<bool>>,
+    daemon: Rc<RefCell<Daemon>>,
 }
 
 fn make_half_row(name: &str) -> (GtkBox, HalfRowWidgets) {
@@ -207,54 +202,23 @@ fn make_half_row(name: &str) -> (GtkBox, HalfRowWidgets) {
     (row, HalfRowWidgets { bar, pct, status })
 }
 
-fn apply_half(
-    widgets: &HalfRowWidgets,
-    available: bool,
-    level: Option<u8>,
-    charging: Option<bool>,
-    low_threshold: u8,
-    power_source: Option<&str>,
-) {
-    widgets.bar.remove_css_class("charging");
-    widgets.bar.remove_css_class("charging-qi");
-    widgets.bar.remove_css_class("low");
-    widgets.bar.remove_css_class("unavailable");
-    widgets.pct.remove_css_class("low");
-    widgets.status.remove_css_class("charging");
-    widgets.status.remove_css_class("charging-qi");
-
-    if !available || level.is_none() {
-        widgets.bar.set_fraction(0.0);
-        widgets.bar.add_css_class("unavailable");
-        widgets.pct.set_text("—");
-        widgets.status.set_text("Offline");
-        return;
+fn apply_half(widgets: &HalfRowWidgets, row: &HalfView) {
+    widgets.bar.set_fraction(row.fraction);
+    widgets.pct.set_text(&row.percentage);
+    widgets.status.set_text(&row.status);
+    for class in ["charging", "charging-qi", "low", "unavailable"] {
+        widgets.bar.remove_css_class(class);
+        widgets.pct.remove_css_class(class);
+        widgets.status.remove_css_class(class);
     }
-
-    let lvl = level.unwrap();
-    widgets.bar.set_fraction((lvl.min(100) as f64) / 100.0);
-    widgets.pct.set_text(&format!("{lvl}%"));
-
-    if charging == Some(true) {
-        if power_source == Some("Qi") {
-            widgets.bar.add_css_class("charging-qi");
-            widgets.status.add_css_class("charging-qi");
-            widgets.status.set_text("Qi");
-        } else {
-            widgets.bar.add_css_class("charging");
-            widgets.status.add_css_class("charging");
-            let text = match power_source {
-                Some(src) => format!("Charging · {src}"),
-                None => "Charging".to_string(),
-            };
-            widgets.status.set_text(&text);
-        }
-    } else if lvl <= low_threshold {
-        widgets.bar.add_css_class("low");
-        widgets.pct.add_css_class("low");
-        widgets.status.set_text("Low");
-    } else {
-        widgets.status.set_text("");
+    if let Some(class) = row.bar_class {
+        widgets.bar.add_css_class(class);
+    }
+    if let Some(class) = row.percentage_class {
+        widgets.pct.add_css_class(class);
+    }
+    if let Some(class) = row.status_class {
+        widgets.status.add_css_class(class);
     }
 }
 
@@ -265,75 +229,34 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
     img.set_paintable(Some(&tex));
 }
 
-fn apply_state(w: &UiWidgets, st: &KeyboardState) {
-    update_header_icon(&w.icon_img, st);
-    if !st.connected {
-        w.title.set_text("ZMK Keyboard");
-        w.subtitle.set_text("DISCONNECTED");
-    } else {
-        let title = st
-            .model
-            .as_deref()
-            .or(st.name.as_deref())
-            .unwrap_or("ZMK Keyboard");
-        w.title.set_text(title);
+fn apply_state(w: &UiWidgets, update: &Update) {
+    *w.daemon.borrow_mut() = update.daemon.clone();
+    let st = update.state.as_ref();
+    w.warning.set_text(update.warning.unwrap_or_default());
+    w.warning.set_visible(update.warning.is_some());
+    update_header_icon(&w.icon_img, st.unwrap_or(&KeyboardState::default()));
+    let view = popover::view(st);
+    w.title.set_text(view.title);
+    w.subtitle.set_text(&view.subtitle);
+    apply_half(&w.left, &view.left);
+    apply_half(&w.right, &view.right);
 
-        let mut sub_parts = vec![st.transport.to_uppercase()];
-        if st.charger.supported {
-            if let Some(mode) = &st.charger.mode {
-                sub_parts.push(mode.to_uppercase());
-            }
-            if st.charger.limit80_capped == Some(true) {
-                sub_parts.push("80% CAP".to_string());
-            }
-        }
-        w.subtitle.set_text(&sub_parts.join(" · "));
-    }
-
-    apply_half(
-        &w.left,
-        st.connected && st.left.available,
-        st.left.level,
-        st.left.charging,
-        st.low_battery_threshold,
-        st.left
-            .power_source
-            .as_deref()
-            .or(st.charger.power_source.as_deref()),
-    );
-    apply_half(
-        &w.right,
-        st.connected && st.right.available,
-        st.right.level,
-        st.right.charging,
-        st.low_battery_threshold,
-        st.right.power_source.as_deref(),
-    );
-
-    w.charger_box.set_visible(st.connected && st.charger.supported);
+    w.charger_box.set_visible(view.charger.is_some());
     *w.syncing_switches.borrow_mut() = true;
-    if st.connected && st.charger.supported {
-        w.limit_switch
-            .set_active(st.charger.limit80_effective == Some(true));
-        if st.charger.limit80_capped == Some(true) {
-            w.limit_sub.set_text("Capped at 80% — replug to recharge");
-        } else if st.charger.limit80_pending == Some(true) {
-            w.limit_sub.set_text("Saving to keyboard flash…");
-        } else {
-            w.limit_sub.set_text("Stop USB & Qi charging at 80%");
-        }
-        w.stop_btn.set_visible(st.charger.can_stop);
+    if let Some(charger) = view.charger {
+        w.limit_switch.set_active(charger.limit_active);
+        w.limit_sub.set_text(charger.limit_subtitle);
+        w.stop_btn.set_visible(charger.can_stop);
     }
-
-    w.notif_switch.set_active(st.notifications_enabled);
+    w.notif_switch.set_sensitive(view.notifications_sensitive);
+    w.notif_switch.set_active(view.notifications);
     *w.syncing_switches.borrow_mut() = false;
-    w.notif_sub
-        .set_text(&format!("Alert at or below {}%", st.low_battery_threshold));
+    w.notif_sub.set_text(&view.notification_subtitle);
 }
 
 fn spawn_dbus_worker(
-    state_tx: mpsc::Sender<KeyboardState>,
-    action_rx: mpsc::Receiver<UiAction>,
+    state_tx: mpsc::UnboundedSender<Update>,
+    action_rx: mpsc::UnboundedReceiver<(Daemon, Action)>,
 ) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -344,79 +267,8 @@ fn spawn_dbus_worker(
         };
 
         rt.block_on(async move {
-            let Ok(bus) = Connection::session().await else {
-                return;
-            };
-            let Ok(proxy) = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await else {
-                return;
-            };
-
-            if let Ok(raw) = proxy.call::<_, _, String>("GetState", &()).await {
-                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                    let _ = state_tx.send(st);
-                }
-            }
-            // Trigger an automatic background refresh on open so state is always fresh.
-            let proxy_refresh = proxy.clone();
-            let tx_refresh = state_tx.clone();
-            tokio::spawn(async move {
-                if let Ok(raw) = proxy_refresh.call::<_, _, String>("Refresh", &()).await {
-                    if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                        let _ = tx_refresh.send(st);
-                    }
-                }
-            });
-
-            // Subscribe to StateChanged signals
-            let bus_sig = bus.clone();
-            let tx_sig = state_tx.clone();
-            tokio::spawn(async move {
-                if let Ok(rule) = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface(IFACE_NAME)
-                    .and_then(|b| b.member("StateChanged"))
-                    .map(|b| b.build())
-                {
-                    if let Ok(mut stream) = MessageStream::for_match_rule(rule, &bus_sig, None).await {
-                        while let Some(Ok(msg)) = stream.next().await {
-                            if let Ok(raw) = msg.body().deserialize::<String>() {
-                                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                                    let _ = tx_sig.send(st);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            // Handle UI actions
-            loop {
-                while let Ok(act) = action_rx.try_recv() {
-                    match act {
-                        UiAction::SetLimit(pol) => {
-                            if let Ok(raw) =
-                                proxy.call::<_, _, String>("SetChargeLimit", &(pol,)).await
-                            {
-                                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                                    let _ = state_tx.send(st);
-                                }
-                            }
-                        }
-                        UiAction::StopCharging => {
-                            if let Ok(raw) = proxy.call::<_, _, String>("StopCharging", &()).await {
-                                if let Ok(st) = serde_json::from_str::<KeyboardState>(&raw) {
-                                    let _ = state_tx.send(st);
-                                }
-                            }
-                        }
-                        UiAction::SetNotifications(enabled) => {
-                            let _ = proxy
-                                .call::<_, _, bool>("SetNotifications", &(enabled,))
-                                .await;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+            if let Ok(bus) = client::session().await {
+                let _ = popover::run_worker(&bus, state_tx, action_rx).await;
             }
         });
     });
@@ -432,7 +284,8 @@ fn main() {
 
     app.connect_activate(move |app| {
         // Toggle behavior: if already open, close on second activation.
-        if let Some(win) = active_win_cb.borrow_mut().take() {
+        // Release the borrow before close() synchronously runs close-request.
+        if let Some(win) = active_win_cb.take() {
             win.close();
             return;
         }
@@ -569,10 +422,19 @@ fn main() {
         notif_col.append(&notif_sub);
 
         let notif_switch = Switch::new();
+        notif_switch.set_sensitive(false);
         notif_switch.set_valign(Align::Center);
         notif_row.append(&notif_col);
         notif_row.append(&notif_switch);
         card.append(&notif_row);
+
+        let warning = Label::new(None);
+        warning.add_css_class("splits-toggle-sub");
+        warning.set_xalign(0.0);
+        warning.set_wrap(true);
+        warning.set_max_width_chars(38);
+        warning.set_visible(false);
+        card.append(&warning);
 
         let backdrop = GtkBox::new(Orientation::Vertical, 0);
         backdrop.add_css_class("splits-backdrop");
@@ -596,34 +458,38 @@ fn main() {
         backdrop.add_controller(click);
         win.set_child(Some(&backdrop));
 
-        let (state_tx, state_rx) = mpsc::channel::<KeyboardState>();
-        let (action_tx, action_rx) = mpsc::channel::<UiAction>();
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
         spawn_dbus_worker(state_tx, action_rx);
+        let daemon = Rc::new(RefCell::new(None));
+        let shown = daemon.clone();
+        let send = move |action| {
+            let _ = action_tx.send((shown.borrow().clone(), action));
+        };
 
         let syncing_switches = Rc::new(RefCell::new(false));
         {
-            let tx = action_tx.clone();
+            let send = send.clone();
             let syncing = syncing_switches.clone();
             limit_switch.connect_state_set(move |_, active| {
                 if !*syncing.borrow() {
-                    let policy = if active { "on" } else { "off" };
-                    let _ = tx.send(UiAction::SetLimit(policy.to_string()));
+                    send(Action::SetLimit(active));
                 }
                 glib::Propagation::Proceed
             });
         }
         {
-            let tx = action_tx.clone();
+            let send = send.clone();
             stop_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiAction::StopCharging);
+                send(Action::StopCharging);
             });
         }
         {
-            let tx = action_tx.clone();
+            let send = send.clone();
             let syncing = syncing_switches.clone();
             notif_switch.connect_state_set(move |_, active| {
                 if !*syncing.borrow() {
-                    let _ = tx.send(UiAction::SetNotifications(active));
+                    send(Action::SetNotifications(active));
                 }
                 glib::Propagation::Proceed
             });
@@ -642,12 +508,12 @@ fn main() {
         win.add_controller(key_ctrl);
 
         // Close when focus leaves the popover (click outside)
-        let had_focus = Rc::new(RefCell::new(false));
+        let had_focus = Rc::new(Cell::new(false));
         let had_focus_cb = had_focus.clone();
         win.connect_is_active_notify(move |w| {
             if w.is_active() {
-                *had_focus_cb.borrow_mut() = true;
-            } else if *had_focus_cb.borrow() {
+                had_focus_cb.set(true);
+            } else if had_focus_cb.get() {
                 w.close();
             }
         });
@@ -664,7 +530,9 @@ fn main() {
             stop_btn,
             notif_switch,
             notif_sub,
+            warning,
             syncing_switches,
+            daemon,
         });
 
         let widgets_poll = widgets.clone();
@@ -676,11 +544,18 @@ fn main() {
             while let Ok(st) = state_rx.try_recv() {
                 apply_state(&widgets_poll, &st);
             }
+            if state_rx.is_closed() {
+                apply_state(&widgets_poll, &Update::default());
+                return glib::ControlFlow::Break;
+            }
             glib::ControlFlow::Continue
         });
 
         let active_close = active_win_cb.clone();
         win.connect_close_request(move |_| {
+            // Closing a focused window also emits is-active=false. Do not
+            // ask GTK to remove the same window a second time.
+            had_focus.set(false);
             *active_close.borrow_mut() = None;
             glib::Propagation::Proceed
         });

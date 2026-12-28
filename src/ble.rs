@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::time::{Instant, error::Elapsed, timeout};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use crate::client::timed_out;
 use crate::protocol::{
     BAS_BLS_UUID, BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID,
     SPLIT_BATTERY_PEER_UUID, ZMK_STUDIO_SERVICE_UUID, HalfBattery, HatsuChargerState,
@@ -17,7 +18,7 @@ const GATT_CHAR_IFACE: &str = "org.bluez.GattCharacteristic1";
 const GATT_DESC_IFACE: &str = "org.bluez.GattDescriptor1";
 const GATT_SVC_IFACE: &str = "org.bluez.GattService1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
-const BATTERY_IFACE: &str = "org.bluez.Battery1";
+pub const BATTERY_IFACE: &str = "org.bluez.Battery1";
 
 pub type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
@@ -77,7 +78,8 @@ pub fn discover_zmk_ble_devices(
             let address = val_str(props, "Address");
             let batt_pct = ifaces
                 .get(BATTERY_IFACE)
-                .and_then(|p| val_u8(p, "Percentage"));
+                .and_then(|p| val_u8(p, "Percentage"))
+                .filter(|&level| level <= 100);
             devices.insert(
                 path.clone(),
                 BleDeviceHandles {
@@ -166,10 +168,38 @@ pub fn discover_zmk_ble_devices(
     matched
 }
 
+/// Why a charger command failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandError {
+    /// The keyboard didn't get the command, or it reported a different result.
+    Failed(String),
+    /// The keyboard may have applied the command, but didn't confirm it in time.
+    Unconfirmed(String),
+}
+
+impl<T: Into<String>> From<T> for CommandError {
+    fn from(message: T) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(message) => f.write_str(message),
+            Self::Unconfirmed(message) => write!(
+                f,
+                "{message}. The keyboard may still have applied the command."
+            ),
+        }
+    }
+}
+
 pub struct BluezBackend {
     bus: Connection,
     name_filter: String,
-    last_control_char: Mutex<Option<String>>,
+    call_timeout: Duration,
+    poll_timeout: Duration,
 }
 
 impl BluezBackend {
@@ -177,8 +207,16 @@ impl BluezBackend {
         Self {
             bus,
             name_filter,
-            last_control_char: Mutex::new(None),
+            call_timeout: Duration::from_secs(5),
+            poll_timeout: Duration::from_secs(12),
         }
+    }
+
+    /// Override the limit for each BlueZ call and for discovery and all reads in one poll.
+    pub fn with_timeouts(mut self, call: Duration, poll: Duration) -> Self {
+        self.call_timeout = call;
+        self.poll_timeout = poll;
+        self
     }
 
     async fn get_managed_objects(&self) -> zbus::Result<ManagedObjects> {
@@ -192,79 +230,117 @@ impl BluezBackend {
         proxy.call("GetManagedObjects", &()).await
     }
 
-    async fn read_gatt_value(&self, path: &str, iface: &str) -> Option<Vec<u8>> {
-        let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, iface)
-            .await
-            .ok()?;
-        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-        proxy.call::<_, _, Vec<u8>>("ReadValue", &(opts)).await.ok()
+    async fn read_gatt_value(
+        &self,
+        path: &str,
+        iface: &str,
+        remaining: Duration,
+    ) -> Result<Option<Vec<u8>>, Elapsed> {
+        timeout(self.call_timeout.min(remaining), async {
+            let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, iface)
+                .await
+                .ok()?;
+            let opts: HashMap<&str, Value<'_>> = HashMap::new();
+            proxy.call::<_, _, Vec<u8>>("ReadValue", &opts).await.ok()
+        })
+        .await
     }
 
-    async fn write_gatt_value(&self, path: &str, payload: &[u8]) -> Result<(), String> {
-        let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, GATT_CHAR_IFACE)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("type", Value::from("request"));
-        let data = payload.to_vec();
-        proxy
-            .call::<_, _, ()>("WriteValue", &(data, opts))
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    pub async fn poll(&self) -> Option<KeyboardState> {
-        let objects = self.get_managed_objects().await.ok()?;
-        let mut handles = discover_zmk_ble_devices(&objects, &self.name_filter);
-        if handles.is_empty() {
-            *self.last_control_char.lock().await = None;
+    /// Read a value before `deadline`. A read that times out ends the poll, so
+    /// nothing else is queued for a keyboard that stopped answering.
+    async fn read_before(
+        &self,
+        deadline: &mut Instant,
+        path: &str,
+        iface: &str,
+    ) -> Option<Vec<u8>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return None;
         }
+        let result = self.read_gatt_value(path, iface, remaining).await;
+        if result.is_err() {
+            *deadline = Instant::now();
+        }
+        result.ok().flatten()
+    }
 
-        handles.sort_by_key(|h| {
+    async fn write_gatt_value(&self, path: &str, payload: &[u8]) -> Result<(), CommandError> {
+        timeout(self.call_timeout, async {
+            let proxy = zbus::Proxy::new(&self.bus, BLUEZ_BUS, path, GATT_CHAR_IFACE).await?;
+            let opts = HashMap::from([("type", Value::from("request"))]);
+            proxy.call::<_, _, ()>("WriteValue", &(payload, opts)).await
+        })
+        .await
+        .map_err(|_| CommandError::Unconfirmed("BlueZ write timed out".into()))?
+        .map_err(|e| match timed_out(&e) {
+            true => CommandError::Unconfirmed(e.to_string()),
+            false => CommandError::Failed(e.to_string()),
+        })
+    }
+
+    async fn selected_device(
+        &self,
+        remaining: Duration,
+    ) -> Result<Option<BleDeviceHandles>, String> {
+        let objects = timeout(self.call_timeout.min(remaining), self.get_managed_objects())
+            .await
+            .map_err(|_| "BlueZ discovery timed out")?
+            .map_err(|e| e.to_string())?;
+        let handles = discover_zmk_ble_devices(&objects, &self.name_filter);
+        Ok(handles.into_iter().min_by_key(|h| {
             std::cmp::Reverse((
                 h.hatsu_control_char.is_some(),
                 h.split_battery_peer_char.is_some(),
                 h.bls_char.is_some(),
                 h.bas_level_chars.len(),
             ))
-        });
-        let dev = handles.remove(0);
-        *self.last_control_char.lock().await = dev.hatsu_control_char.clone();
+        }))
+    }
 
+    async fn control_path(&self) -> Result<String, String> {
+        // BlueZ can retain GATT objects after a disconnect. Recheck Device1 on every command.
+        self.selected_device(self.call_timeout)
+            .await?
+            .and_then(|dev| dev.hatsu_control_char)
+            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())
+    }
+
+    pub async fn poll(&self) -> Option<KeyboardState> {
+        let mut deadline = Instant::now() + self.poll_timeout;
+        let dev = self.selected_device(self.poll_timeout).await.ok()??;
         let mut left = HalfBattery::default();
         let mut right = HalfBattery::default();
 
         // BAS 1.0 battery levels
-        let mut bas_readings: Vec<(u16, u8)> = Vec::new();
-        for (idx, (char_path, cpf_path)) in dev.bas_level_chars.iter().enumerate() {
-            let Some(raw) = self.read_gatt_value(char_path, GATT_CHAR_IFACE).await else {
-                continue;
+        let mut bas_readings = Vec::new();
+        let mut use_cpf = dev.bas_level_chars.len() > 1
+            && dev.bas_level_chars.iter().all(|(_, cpf)| cpf.is_some());
+        for (char_path, cpf_path) in &dev.bas_level_chars {
+            // A failed read still occupies its half's slot in descriptor order.
+            let level = self
+                .read_before(&mut deadline, char_path, GATT_CHAR_IFACE)
+                .await
+                .as_deref()
+                .and_then(decode_bas_level);
+            let order = if use_cpf && let Some(cpf) = cpf_path {
+                self.read_before(&mut deadline, cpf, GATT_DESC_IFACE)
+                    .await
+                    .as_deref()
+                    .and_then(decode_cpf_description)
+            } else {
+                None
             };
-            let Some(level) = decode_bas_level(&raw) else {
-                continue;
-            };
-            let mut order = idx as u16;
-            if let Some(cpf) = cpf_path {
-                if let Some(cpf_raw) = self.read_gatt_value(cpf, GATT_DESC_IFACE).await {
-                    if let Some(desc) = decode_cpf_description(&cpf_raw) {
-                        order = desc;
-                    }
-                }
-            }
+            use_cpf = order.is_some();
             bas_readings.push((order, level));
         }
-        bas_readings.sort_by_key(|(o, _)| *o);
+        // CPF descriptions and handle indices are unrelated. Use one order for all slots.
+        if use_cpf {
+            bas_readings.sort_by_key(|(order, _)| *order);
+        }
 
-        if let Some((_, lvl)) = bas_readings.first() {
-            left = HalfBattery {
-                available: true,
-                level: Some(*lvl),
-                charging: None,
-                power_source: None,
-                source: Some("ble".to_string()),
-            };
-        } else if let Some(lvl) = dev.battery_level_fallback {
+        let mut levels = bas_readings.into_iter().map(|(_, level)| level);
+        if let Some(lvl) = levels.next().flatten().or(dev.battery_level_fallback) {
             left = HalfBattery {
                 available: true,
                 level: Some(lvl),
@@ -274,10 +350,10 @@ impl BluezBackend {
             };
         }
 
-        if let Some((_, lvl)) = bas_readings.get(1) {
+        if let Some(lvl) = levels.next().flatten() {
             right = HalfBattery {
                 available: true,
-                level: Some(*lvl),
+                level: Some(lvl),
                 charging: None,
                 power_source: None,
                 source: Some("ble".to_string()),
@@ -286,7 +362,10 @@ impl BluezBackend {
 
         // BAS 1.1 charging state (central half)
         if let Some(bls_path) = &dev.bls_char {
-            if let Some(raw) = self.read_gatt_value(bls_path, GATT_CHAR_IFACE).await {
+            if let Some(raw) = self
+                .read_before(&mut deadline, bls_path, GATT_CHAR_IFACE)
+                .await
+            {
                 if let Some(bls) = decode_bls(&raw) {
                     left.charging = Some(bls.charging);
                 }
@@ -295,7 +374,10 @@ impl BluezBackend {
 
         // Right-half split battery GATT relay
         if let Some(peer_path) = &dev.split_battery_peer_char {
-            if let Some(raw) = self.read_gatt_value(peer_path, GATT_CHAR_IFACE).await {
+            if let Some(raw) = self
+                .read_before(&mut deadline, peer_path, GATT_CHAR_IFACE)
+                .await
+            {
                 if let Some(peer) = decode_ble_split_battery(&raw) {
                     right = peer;
                 }
@@ -305,7 +387,19 @@ impl BluezBackend {
         // Hatsu charge control (without voltage)
         let mut charger = HatsuChargerState::default();
         if let Some(ctrl_path) = &dev.hatsu_control_char {
-            if let Some(raw) = self.read_gatt_value(ctrl_path, GATT_CHAR_IFACE).await {
+            let mut raw = self
+                .read_before(&mut deadline, ctrl_path, GATT_CHAR_IFACE)
+                .await;
+            let retry = Instant::now() + Duration::from_millis(500);
+            if raw.is_none() && retry < deadline {
+                // The firmware refuses reads while its sample is stale and renews it within a
+                // second. Without a retry the charger controls would vanish until the next poll.
+                tokio::time::sleep_until(retry).await;
+                raw = self
+                    .read_before(&mut deadline, ctrl_path, GATT_CHAR_IFACE)
+                    .await;
+            }
+            if let Some(raw) = raw {
                 if let Some(decoded) = decode_hatsu_control(&raw) {
                     if left.charging.is_none() {
                         left.charging = Some(decoded.mode.as_deref() == Some("charging"));
@@ -331,45 +425,83 @@ impl BluezBackend {
         Some(ks)
     }
 
-    pub async fn set_charge_limit(&self, policy: &str) -> Result<HatsuChargerState, String> {
-        let mut char_path = self.last_control_char.lock().await.clone();
-        if char_path.is_none() {
-            let _ = self.poll().await;
-            char_path = self.last_control_char.lock().await.clone();
-        }
-        let path = char_path
-            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())?;
-
-        let payload = encode_hatsu_limit_command(policy)?;
-        self.write_gatt_value(&path, &payload).await?;
-
-        let expected = policy.trim().to_ascii_lowercase();
-        for _ in 0..15 {
-            if let Some(raw) = self.read_gatt_value(&path, GATT_CHAR_IFACE).await {
-                if let Some(ctrl) = decode_hatsu_control(&raw) {
-                    if ctrl.limit80_pending != Some(true) {
-                        if ctrl.limit80_save_error == Some(true)
-                            || ctrl.limit80_policy.as_deref() != Some(expected.as_str())
-                        {
-                            return Err("Could not verify saved 80% charging policy".to_string());
-                        }
-                        return Ok(ctrl);
-                    }
+    async fn limit_status(
+        &self,
+        path: &str,
+        wait_for_save: bool,
+    ) -> Result<HatsuChargerState, String> {
+        const ATTEMPTS: u32 = 15;
+        let retry_delay = Duration::from_millis(200).min(self.call_timeout / ATTEMPTS);
+        let start = Instant::now();
+        let mut pending = false;
+        let mut problem = "BlueZ read timed out while checking the charging policy";
+        // The firmware can refuse a stale sample even on a healthy connection.
+        // Share one read timeout across retries and never retry the write.
+        for attempt in 0..ATTEMPTS {
+            if attempt != 0 {
+                if self.call_timeout.saturating_sub(start.elapsed()) <= retry_delay {
+                    break;
                 }
+                tokio::time::sleep(retry_delay).await;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let Some(remaining) = self.call_timeout.checked_sub(start.elapsed()) else {
+                break;
+            };
+            let Ok(raw) = self
+                .read_gatt_value(path, GATT_CHAR_IFACE, remaining)
+                .await
+            else {
+                break;
+            };
+            let Some(ctrl) = raw.as_deref().and_then(decode_hatsu_control) else {
+                if !pending {
+                    problem = "Could not read the 80% charging policy";
+                }
+                continue;
+            };
+            match ctrl.limit80_pending {
+                None => return Err("Firmware does not support the 80% charging policy".into()),
+                Some(true) if !wait_for_save => {
+                    return Err("80% charging policy save already pending".into());
+                }
+                Some(true) => {
+                    pending = true;
+                    problem = "80% charging policy save still pending";
+                }
+                Some(false) => return Ok(ctrl),
+            }
         }
-        Err("80% charging policy save still pending".to_string())
+        Err(problem.into())
     }
 
-    pub async fn stop_charging(&self) -> Result<(), String> {
-        let mut char_path = self.last_control_char.lock().await.clone();
-        if char_path.is_none() {
-            let _ = self.poll().await;
-            char_path = self.last_control_char.lock().await.clone();
+    pub async fn set_charge_limit(&self, policy: &str) -> Result<HatsuChargerState, CommandError> {
+        let payload = encode_hatsu_limit_command(policy)?;
+        let path = self.control_path().await?;
+        self.limit_status(&path, false).await?;
+        self.write_gatt_value(&path, &payload).await?;
+
+        // Until pending clears the status can still describe the previous save.
+        let ctrl = self
+            .limit_status(&path, true)
+            .await
+            .map_err(CommandError::Unconfirmed)?;
+        let expected = policy.trim().to_ascii_lowercase();
+        let effective = match expected.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => ctrl.limit80_default,
+        };
+        if ctrl.limit80_save_error == Some(true)
+            || ctrl.limit80_policy.as_deref() != Some(expected.as_str())
+            || ctrl.limit80_effective != effective
+        {
+            return Err("Could not verify saved 80% charging policy".into());
         }
-        let path = char_path
-            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())?;
+        Ok(ctrl)
+    }
+
+    pub async fn stop_charging(&self) -> Result<(), CommandError> {
+        let path = self.control_path().await?;
         let payload = encode_hatsu_stop_command();
         self.write_gatt_value(&path, &payload).await
     }

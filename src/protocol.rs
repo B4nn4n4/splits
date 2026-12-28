@@ -200,21 +200,25 @@ impl KeyboardState {
     }
 }
 
+const MODEL_ALIASES: &[(&str, &str)] = &[
+    ("hatsu", "Hatsu"),
+    ("zen", "Corneish Zen"),
+    ("corneish", "Corneish Zen"),
+    ("corneishzen", "Corneish Zen"),
+    ("tracktyl", "Tractyl"),
+    ("tractyl", "Tractyl"),
+];
+
 pub fn infer_model(name: Option<&str>) -> Option<String> {
     let raw = name?.trim();
     if raw.is_empty() {
         return None;
     }
     let lower = raw.to_lowercase();
-    if lower.contains("hatsu") {
-        Some("Hatsu".to_string())
-    } else if lower.contains("zen") || lower.contains("corneish") {
-        Some("Corneish Zen".to_string())
-    } else if lower.contains("tracktyl") || lower.contains("tractyl") {
-        Some("Tractyl".to_string())
-    } else {
-        Some(raw.to_string())
-    }
+    let model = MODEL_ALIASES
+        .iter()
+        .find_map(|&(alias, model)| lower.contains(alias).then_some(model));
+    Some(model.unwrap_or(raw).to_string())
 }
 
 pub fn decode_bas_level(data: &[u8]) -> Option<u8> {
@@ -339,7 +343,7 @@ pub fn is_zmk_usb_battery_descriptor(rdesc: &[u8]) -> bool {
 }
 
 pub fn decode_ble_split_battery(data: &[u8]) -> Option<HalfBattery> {
-    if data.len() < 4 || data[0] != 1 {
+    if data.len() < 4 || data[0] != 1 || data[1] > 1 {
         return None;
     }
     if data[1] == 0 {
@@ -367,7 +371,7 @@ pub fn decode_ble_split_battery(data: &[u8]) -> Option<HalfBattery> {
 }
 
 pub fn decode_usb_feature2(data: &[u8]) -> Option<HalfBattery> {
-    if data.len() < 4 || data[0] != 2 {
+    if data.len() < 4 || data[0] != 2 || data[1] > 1 {
         return None;
     }
     if data[1] == 0 {
@@ -380,7 +384,7 @@ pub fn decode_usb_feature2(data: &[u8]) -> Option<HalfBattery> {
         });
     }
     let level = data[2];
-    if level > 100 {
+    if level > 100 || data[3] > 1 {
         return None;
     }
     Some(HalfBattery {
@@ -393,6 +397,14 @@ pub fn decode_usb_feature2(data: &[u8]) -> Option<HalfBattery> {
 }
 
 fn merge_half(usb: &HalfBattery, ble: &HalfBattery) -> HalfBattery {
+    // Linux can cache the last power_supply reading after a split disconnect.
+    // A BLE peer report with available=0 explicitly invalidates that sample.
+    if !ble.available
+        && ble.source.as_deref() == Some("ble")
+        && usb.source.as_deref() == Some("usb-sysfs")
+    {
+        return ble.clone();
+    }
     let available = usb.available || ble.available;
     let level = if usb.available { usb.level } else { ble.level };
     let charging = if usb.available && usb.charging.is_some() {
@@ -418,13 +430,49 @@ fn merge_half(usb: &HalfBattery, ble: &HalfBattery) -> HalfBattery {
     }
 }
 
+// Display names allow substrings. For pairing require an unambiguous model word:
+// e.g. "Frozen" contains "zen", and a custom BLE name may differ from USB.
+fn known_model(state: &KeyboardState) -> Option<&'static str> {
+    let name = state.name.as_deref().or(state.model.as_deref())?;
+    let mut models = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|word| {
+            MODEL_ALIASES
+                .iter()
+                .find_map(|&(alias, model)| word.eq_ignore_ascii_case(alias).then_some(model))
+        });
+    let first = models.next()?;
+    models.all(|model| model == first).then_some(first)
+}
+
+fn select_usb_keyboard(
+    ble: Option<&KeyboardState>,
+    usb: impl IntoIterator<Item = KeyboardState>,
+) -> Option<KeyboardState> {
+    let mut candidates = usb.into_iter();
+    let Some(target) = ble.and_then(known_model) else {
+        return candidates.next();
+    };
+    let mut fallback = None;
+    for candidate in candidates {
+        match known_model(&candidate) {
+            Some(model) if model == target => return Some(candidate),
+            None if fallback.is_none() => fallback = Some(candidate),
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// Pass the full USB scan to prefer a matching model, or one optional keyboard.
 pub fn merge_keyboard_states(
     ble: Option<KeyboardState>,
-    usb: Option<KeyboardState>,
+    usb: impl IntoIterator<Item = KeyboardState>,
     notifications_enabled: bool,
     low_battery_threshold: u8,
     updated_at: Option<f64>,
 ) -> KeyboardState {
+    let usb = select_usb_keyboard(ble.as_ref(), usb);
     let mut merged = match (ble, usb) {
         (None, None) => KeyboardState::default(),
         (Some(b), None) => b,
@@ -453,13 +501,21 @@ pub fn merge_keyboard_states(
     merged
 }
 
-pub fn format_half_summary(label: &str, half: &HalfBattery) -> Option<String> {
+fn format_half_level(half: &HalfBattery) -> Option<String> {
     if !half.available {
         return None;
     }
     let level = half.level?;
-    let bolt = if half.charging == Some(true) { "⚡" } else { "" };
-    Some(format!("{label} {level}%{bolt}"))
+    let bolt = if half.charging == Some(true) {
+        "⚡"
+    } else {
+        ""
+    };
+    Some(format!("{level}%{bolt}"))
+}
+
+pub fn format_half_summary(label: &str, half: &HalfBattery) -> Option<String> {
+    Some(format!("{label} {}", format_half_level(half)?))
 }
 
 pub fn format_tooltip(state: &KeyboardState) -> String {
@@ -516,40 +572,12 @@ pub fn format_waybar_payload(state: &KeyboardState, show_disconnected: bool) -> 
         });
     }
 
-    let mut halves = Vec::new();
-    if state.left.available
-        && let Some(level) = state.left.level
-    {
-        let bolt = if state.left.charging == Some(true) {
-            "⚡"
-        } else {
-            ""
-        };
-        halves.push(format!("L {level}%{bolt}"));
-    }
-    if state.right.available
-        && let Some(level) = state.right.level
-    {
-        let bolt = if state.right.charging == Some(true) {
-            "⚡"
-        } else {
-            ""
-        };
-        halves.push(format!("R {level}%{bolt}"));
-    }
-
-    let text = if halves.is_empty() {
-        "󰌌".to_string()
-    } else if halves.len() == 1 {
-        let level = if state.left.available {
-            state.left.level.unwrap_or(0)
-        } else {
-            state.right.level.unwrap_or(0)
-        };
-        let bolt = if state.any_charging { "⚡" } else { "" };
-        format!("󰌌 {level}%{bolt}")
-    } else {
-        format!("󰌌 {}", halves.join(" "))
+    let left = format_half_level(&state.left);
+    let right = format_half_level(&state.right);
+    let text = match (left, right) {
+        (None, None) => "󰌌".to_string(),
+        (Some(level), None) | (None, Some(level)) => format!("󰌌 {level}"),
+        (Some(l), Some(r)) => format!("󰌌 L {l} R {r}"),
     };
 
     let mut classes = vec!["connected".to_string(), state.transport.replace('+', "-")];
@@ -578,6 +606,91 @@ pub fn format_waybar_payload(state: &KeyboardState, show_disconnected: bool) -> 
 mod tests {
     use super::*;
 
+    fn keyboard(name: &str, transport: &str, level: u8) -> KeyboardState {
+        KeyboardState {
+            connected: true,
+            name: Some(name.into()),
+            model: infer_model(Some(name)),
+            transport: transport.into(),
+            left: HalfBattery {
+                available: true,
+                level: Some(level),
+                source: Some(transport.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn different_known_models_keep_ble_batteries_and_controls_together() {
+        let mut ble = keyboard("Hatsu Left", "ble", 23);
+        ble.ble_path = Some("/keyboard".into());
+        ble.charger = decode_hatsu_control(&[0; 20]).unwrap();
+        let expected = merge_keyboard_states(Some(ble.clone()), None, false, 23, Some(1.5));
+        assert!(expected.any_low);
+        for product in ["Corneish Zen", "TRACKTYL"] {
+            let usb = keyboard(product, "usb", 92);
+            let merged = merge_keyboard_states(Some(ble.clone()), Some(usb), false, 23, Some(1.5));
+            assert_eq!(merged, expected);
+        }
+    }
+
+    #[test]
+    fn aliases_and_unknown_product_names_still_merge() {
+        for (name, product) in [
+            ("Tracktyl", "Tractyl Left"),
+            ("Corneish Zen", "ZEN"),
+            ("Hatsu Left", "ZMK Keyboard"),
+            ("Hatsu Left", "Frozen Split"),
+            ("My board", "Zen"),
+            ("Custom BLE", "Custom USB"),
+        ] {
+            let ble = keyboard(name, "ble", 32);
+            let usb = keyboard(product, "usb", 81);
+            let state = merge_keyboard_states(Some(ble), Some(usb), true, 20, None);
+            assert_eq!(state.transport, "usb+ble", "{name} / {product}");
+            assert_eq!(state.name.as_deref(), Some(name));
+            assert_eq!(state.left.level, Some(81));
+        }
+    }
+
+    #[test]
+    fn prefers_a_matching_usb_model_but_keeps_scan_order_without_ble() {
+        let usb = [
+            keyboard("Corneish Zen", "usb", 92),
+            keyboard("ZMK Keyboard", "usb", 60),
+            keyboard("Angry Miao Hatsu", "usb", 27),
+        ];
+        let ble = keyboard("Hatsu Left", "ble", 23);
+        let merged = merge_keyboard_states(Some(ble), usb.clone(), true, 20, None);
+        assert_eq!(merged.left.level, Some(27));
+        assert_eq!(merged.transport, "usb+ble");
+        let first = merge_keyboard_states(None, usb, true, 20, None);
+        assert_eq!(first.left.level, Some(92));
+        assert_eq!(first.transport, "usb");
+    }
+
+    #[test]
+    fn waybar_uses_the_only_reported_level_in_partial_state_json() {
+        let mut state = keyboard("Zen", "ble", 41);
+        state.left.level = None;
+        state.right = decode_ble_split_battery(&[1, 1, 76, 1]).unwrap();
+        state.refresh_derived();
+        // The CLI accepts optional levels from GetState and StateChanged.
+        let payload = serde_json::to_string(&state).unwrap();
+        let received: KeyboardState = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            format_waybar_payload(&received, false),
+            json!({
+                "text": "󰌌 76%⚡",
+                "tooltip": "Corneish Zen (BLE)\nRight: 76%⚡",
+                "class": ["connected", "ble", "charging"],
+                "percentage": 76
+            })
+        );
+    }
+
     #[test]
     fn bas_level_and_cpf() {
         assert_eq!(decode_bas_level(&[29]), Some(29));
@@ -590,6 +703,11 @@ mod tests {
             Some(1)
         );
         assert_eq!(decode_cpf_description(&[1, 2, 3]), None);
+        assert_eq!(decode_cpf_description(&[4, 0, 0xad, 0x27, 1, 1]), None);
+        assert_eq!(
+            decode_cpf_description(&[4, 0, 0xad, 0x27, 1, 0x34, 0x12]),
+            Some(0x1234)
+        );
     }
 
     #[test]
@@ -604,6 +722,15 @@ mod tests {
         assert!(chg.charging);
         assert_eq!(chg.wired_power, "connected");
         assert_eq!(chg.charge_state, "charging");
+
+        // charge_state.c: powered but inactive at the Hatsu cutoff. The
+        // firmware keeps wireless power unknown even on Qi-capable boards.
+        let idle = decode_bls(&[0, 0x73, 0]).unwrap();
+        assert_eq!(idle.wired_power, "connected");
+        assert_eq!(idle.wireless_power, "unknown");
+        assert_eq!(idle.charge_state, "discharging_inactive");
+        assert!(!idle.charging);
+        assert!(decode_bls(&[0, 0x73]).is_none());
     }
 
     #[test]
@@ -637,8 +764,53 @@ mod tests {
         assert_eq!(encode_hatsu_limit_command("default").unwrap(), b"limit:\x00");
         assert_eq!(encode_hatsu_limit_command("on").unwrap(), b"limit:\x01");
         assert_eq!(encode_hatsu_limit_command("off").unwrap(), b"limit:\x02");
+        assert_eq!(encode_hatsu_limit_command(" OFF ").unwrap(), b"limit:\x02");
         assert!(encode_hatsu_limit_command("invalid").is_err());
         assert_eq!(encode_hatsu_stop_command(), b"stop");
+    }
+
+    #[test]
+    fn hatsu_control_extensions_follow_the_firmware_build() {
+        // hatsu_charger.c read_control: status, optional source byte,
+        // then hatsu_limit_status() with the session's capped bit.
+        let mut frame = [0; 23];
+        frame[0] = 8;
+        frame[1] = 5;
+        frame[16..18].copy_from_slice(&[0xff, 0xff]);
+        frame[20] = 0x03;
+        assert!(decode_hatsu_control(&frame[..19]).is_none());
+        assert!(decode_hatsu_control(&frame).is_none());
+        let base = decode_hatsu_control(&frame[..20]).unwrap();
+        assert_eq!(base.mode.as_deref(), Some("locked"));
+        assert_eq!(base.reason.as_deref(), Some("fault"));
+        assert_eq!(base.seconds, Some(u16::MAX));
+        assert!(base.is_locked && !base.can_stop && !base.valid);
+        assert_eq!(base.vbus, None);
+        assert_eq!(base.power_source, None);
+
+        let wired = decode_hatsu_control(&frame[..21]).unwrap();
+        assert_eq!(wired.power_source.as_deref(), Some("USB"));
+        assert_eq!(wired.p0_05, Some(true));
+        assert_eq!(wired.qi_awake, None);
+        assert_eq!(wired.idle, None);
+        assert_eq!(wired.green80, None);
+        assert_eq!(wired.limit80_policy, None);
+
+        frame[0] = 13;
+        frame[20] = 0xe8;
+        frame[21] = 0x3c;
+        let extended = decode_hatsu_control(&frame[..22]).unwrap();
+        assert_eq!(extended.mode.as_deref(), Some("qi-loss"));
+        assert!(!extended.can_stop && !extended.is_locked);
+        assert_eq!(extended.qi_awake, Some(false));
+        assert_eq!(extended.idle, Some(true));
+        assert_eq!(extended.green80, Some(true));
+        assert_eq!(extended.limit80_effective, Some(false));
+        assert_eq!(extended.limit80_policy.as_deref(), Some("off"));
+        assert_eq!(extended.limit80_default, Some(true));
+        assert_eq!(extended.limit80_pending, Some(true));
+        assert_eq!(extended.limit80_save_error, Some(true));
+        assert_eq!(extended.limit80_capped, Some(false));
     }
 
     #[test]
@@ -665,6 +837,28 @@ mod tests {
 
         assert_eq!(decode_ble_split_battery(&[2, 1, 50, 0]), None);
         assert_eq!(decode_ble_split_battery(&[1, 1, 101, 0]), None);
+        assert_eq!(decode_ble_split_battery(&[1, 1, 0]), None);
+        assert_eq!(decode_usb_feature2(&[2, 1, 0]), None);
+        assert_eq!(decode_usb_feature2(&[2, 1, 101, 0]), None);
+        // USB Input 1 offsets percentage by one. Only Feature 2 is plain percent.
+        assert_eq!(decode_usb_feature2(&[1, 101, 1, 0]), None);
+        assert_eq!(
+            decode_usb_feature2(&[2, 1, 100, 0]).unwrap().level,
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn malformed_availability_is_not_an_empty_battery() {
+        assert_eq!(decode_ble_split_battery(&[1, 255, 0, 0]), None);
+        assert_eq!(decode_usb_feature2(&[2, 255, 0, 0]), None);
+    }
+
+    #[test]
+    fn usb_charging_is_a_boolean_not_ble_charge_flags() {
+        assert_eq!(decode_usb_feature2(&[2, 1, 10, 3]), None);
+        let qi = decode_ble_split_battery(&[1, 1, 10, 3]).unwrap();
+        assert_eq!(qi.power_source.as_deref(), Some("Qi"));
     }
 
     #[test]
@@ -692,6 +886,8 @@ mod tests {
             name: Some("Hatsu Left".to_string()),
             model: Some("Hatsu".to_string()),
             transport: "ble".to_string(),
+            ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            ble_path: Some("/private/bluez/path".into()),
             left: HalfBattery {
                 available: true,
                 level: Some(79),
@@ -736,7 +932,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let merged = merge_keyboard_states(Some(ble), Some(usb), true, 20, None);
+        let merged = merge_keyboard_states(Some(ble), Some(usb), false, 25, Some(123.5));
         assert_eq!(merged.transport, "usb+ble");
         assert_eq!(merged.left.level, Some(80));
         assert_eq!(merged.left.source.as_deref(), Some("usb+ble"));
@@ -744,11 +940,101 @@ mod tests {
         assert_eq!(merged.right.source.as_deref(), Some("ble"));
         assert_eq!(merged.lowest_level, Some(58));
 
-        let wb = format_waybar_payload(&merged, false);
-        assert_eq!(wb["text"], "󰌌 L 80%⚡ R 58%⚡");
-        let tip = format_tooltip(&merged);
-        assert!(!tip.contains('V'));
-        assert!(tip.contains("Left: 80%⚡"));
-        assert!(tip.contains("Right: 58%⚡"));
+        // GetState, StateChanged and splits status share this serialized state.
+        assert_eq!(
+            serde_json::to_value(&merged).unwrap(),
+            json!({
+                "connected": true, "name": "Hatsu Left", "model": "Hatsu",
+                "transport": "usb+ble", "ble_address": "AA:BB:CC:DD:EE:FF",
+                "left": {
+                    "available": true, "level": 80, "charging": true,
+                    "power_source": "USB", "source": "usb+ble"
+                },
+                "right": {
+                    "available": true, "level": 58, "charging": true,
+                    "power_source": null, "source": "ble"
+                },
+                "charger": {
+                    "supported": true, "mode": "armed", "reason": null, "seconds": null,
+                    "valid": false, "vbus": null, "p0_05": null, "qi_source": null,
+                    "qi_auto": null, "qi_awake": null, "idle": null, "green80": null,
+                    "limit80_effective": true, "limit80_policy": "on", "limit80_default": null,
+                    "limit80_pending": null, "limit80_save_error": null, "limit80_capped": null,
+                    "can_stop": false, "is_locked": false, "power_source": null
+                },
+                "lowest_level": 58, "any_charging": true, "any_low": false,
+                "notifications_enabled": false, "low_battery_threshold": 25, "updated_at": 123.5
+            })
+        );
+        assert_eq!(
+            format_waybar_payload(&merged, false),
+            json!({
+                "text": "󰌌 L 80%⚡ R 58%⚡",
+                "tooltip": "Hatsu (USB+BLE)\nLeft: 80%⚡\nRight: 58%⚡\nCharger: armed · 80% limit: on (on)",
+                "class": ["connected", "usb-ble", "charging"],
+                "percentage": 58
+            })
+        );
+    }
+
+    #[test]
+    fn charging_suppresses_low_only_for_that_half_and_faults_are_visible() {
+        let mut state = keyboard("Hatsu", "ble", 0);
+        state.left.charging = Some(true);
+        let mut frame = [0; 22];
+        frame[0] = 5;
+        frame[19] = 1;
+        frame[20] = 0x9c;
+        frame[21] = 3;
+        state.charger = decode_hatsu_control(&frame).unwrap();
+        state.refresh_derived();
+        assert_eq!(state.left.power_source.as_deref(), Some("Qi"));
+        assert!(!state.any_low);
+        assert_eq!(
+            format_waybar_payload(&state, false),
+            json!({
+                "text": "󰌌 0%⚡",
+                "tooltip": "Hatsu (BLE)\nLeft: 0%⚡ · Qi\nCharger: charging · 80% limit: on (on)",
+                "class": ["connected", "ble", "charging"],
+                "percentage": 0
+            })
+        );
+
+        state.right = decode_ble_split_battery(&[1, 1, 20, 0]).unwrap();
+        state.refresh_derived();
+        assert!(state.any_low && state.any_charging);
+        assert_eq!(state.lowest_level, Some(0));
+        state.left.charging = Some(false);
+        state.charger.mode = Some("locked".into());
+        state.refresh_derived();
+        assert_eq!(state.left.power_source, None);
+        assert!(!state.any_charging && !state.charger.can_stop);
+        assert_eq!(
+            format_waybar_payload(&state, false)["class"],
+            json!(["connected", "ble", "low", "fault"])
+        );
+    }
+
+    #[test]
+    fn waybar_omits_percentage_without_a_reading() {
+        let mut state = KeyboardState::default();
+        for (show, text) in [(false, ""), (true, "󰌌")] {
+            assert_eq!(
+                format_waybar_payload(&state, show),
+                json!({
+                    "text": text, "tooltip": "ZMK keyboard: not connected",
+                    "class": ["disconnected"]
+                })
+            );
+        }
+        state.connected = true;
+        state.transport = "usb".into();
+        assert_eq!(
+            format_waybar_payload(&state, false),
+            json!({
+                "text": "󰌌", "tooltip": "ZMK Keyboard (USB)",
+                "class": ["connected", "usb"]
+            })
+        );
     }
 }

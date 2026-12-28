@@ -1,15 +1,15 @@
 use std::io::{self, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::json;
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::Connection;
 
 use splits::ble::BluezBackend;
-use splits::protocol::{KeyboardState, format_waybar_payload, merge_keyboard_states};
-use splits::usb::scan_usb_keyboards;
-use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
+use splits::cli::{Snapshot, optional_reply};
+use splits::client;
+use splits::protocol::{KeyboardState, format_waybar_payload};
+use splits::usb::UsbRoots;
 
 #[derive(Parser, Debug)]
 #[command(name = "splits", about = "CLI for ZMK split keyboards")]
@@ -56,54 +56,67 @@ enum Command {
     Popover,
 }
 
-async fn direct_poll(filter: &str) -> KeyboardState {
-    let ble_state = match Connection::system().await {
-        Ok(sys_bus) => BluezBackend::new(sys_bus, filter.to_string()).poll().await,
-        Err(_) => None,
+async fn hardware_command(
+    method: &str,
+    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+) -> Result<Option<String>, String> {
+    let Ok(bus) = client::session().await else {
+        return Ok(None);
     };
-    let usb_state = scan_usb_keyboards(filter).into_iter().next();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .ok();
-    merge_keyboard_states(ble_state, usb_state, true, 20, now)
+    let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
+    optional_reply(proxy.call(method, body).await).map_err(|err| {
+        if client::timed_out(&err) {
+            client::TIMEOUT_WARNING.into()
+        } else {
+            err.to_string()
+        }
+    })
 }
 
-async fn daemon_get_state(bus: &Connection) -> Result<String, zbus::Error> {
-    let proxy = zbus::Proxy::new(bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await?;
-    proxy.call("GetState", &()).await
+async fn print_snapshot(snapshot: Snapshot, filter: &str) -> Result<(), String> {
+    let session = client::session().await.ok();
+    let line = snapshot
+        .read(
+            session.as_ref(),
+            Connection::system(),
+            &UsbRoots::default(),
+            filter,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("{line}");
+    Ok(())
 }
 
-fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) {
+fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if waybar {
         if let Ok(st) = serde_json::from_str::<KeyboardState>(payload) {
             let wb = format_waybar_payload(&st, show_disconnected);
-            println!("{}", serde_json::to_string(&wb).unwrap_or_default());
+            writeln!(out, "{wb}")?;
         }
     } else {
-        println!("{payload}");
+        writeln!(out, "{payload}")?;
     }
-    let _ = io::stdout().flush();
+    out.flush()
 }
 
 async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> {
-    let bus = Connection::session().await.map_err(|e| e.to_string())?;
-    let initial = daemon_get_state(&bus).await.map_err(|e| e.to_string())?;
-    emit_line(&initial, waybar, show_disconnected);
-
-    let rule = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface(IFACE_NAME)
-        .and_then(|b| b.member("StateChanged"))
-        .map(|b| b.build())
-        .map_err(|e| e.to_string())?;
-    let mut stream = MessageStream::for_match_rule(rule, &bus, None)
+    let bus = client::session().await.map_err(|e| e.to_string())?;
+    let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
+    // Queue changes from the daemon while the initial snapshot is in flight.
+    let stream = proxy
+        .receive_signal("StateChanged")
         .await
         .map_err(|e| e.to_string())?;
-
-    while let Some(Ok(msg)) = stream.next().await {
-        if let Ok(payload) = msg.body().deserialize::<String>() {
-            emit_line(&payload, waybar, show_disconnected);
+    let initial = client::get_state(&proxy).await.map_err(|e| e.to_string())?;
+    let changes = stream.filter_map(|msg| std::future::ready(msg.body().deserialize::<String>().ok()));
+    let mut lines = futures_util::stream::iter([initial]).chain(changes);
+    while let Some(payload) = lines.next().await {
+        match emit_line(&payload, waybar, show_disconnected) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(err) => return Err(err.to_string()),
         }
     }
     Ok(())
@@ -114,43 +127,13 @@ async fn main() {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.cmd {
         Command::Status { pretty, filter } => {
-            let json_str = match Connection::session().await {
-                Ok(bus) => match daemon_get_state(&bus).await {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let st = direct_poll(&filter).await;
-                        serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
-                    }
-                },
-                Err(_) => {
-                    let st = direct_poll(&filter).await;
-                    serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
-                }
-            };
-            if pretty {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&val).unwrap_or(json_str)
-                    );
-                } else {
-                    println!("{json_str}");
-                }
-            } else {
-                println!("{json_str}");
-            }
-            Ok(())
+            print_snapshot(Snapshot::Status { pretty }, &filter).await
         }
         Command::Watch => cmd_watch(false, false).await,
         Command::Refresh => async {
-            let bus = Connection::session().await.map_err(|e| e.to_string())?;
-            let proxy = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME)
-                .await
-                .map_err(|e| e.to_string())?;
-            let payload: String = proxy
-                .call("Refresh", &())
-                .await
-                .map_err(|e| e.to_string())?;
+            let bus = client::session().await.map_err(|e| e.to_string())?;
+            let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
+            let payload = client::refresh(&proxy).await.map_err(|e| e.to_string())?;
             println!("{payload}");
             Ok(())
         }
@@ -163,46 +146,20 @@ async fn main() {
             if watch {
                 cmd_watch(true, show_disconnected).await
             } else {
-                let st = match Connection::session().await {
-                    Ok(bus) => match daemon_get_state(&bus).await {
-                        Ok(s) => serde_json::from_str::<KeyboardState>(&s)
-                            .unwrap_or_else(|_| KeyboardState::default()),
-                        Err(_) => direct_poll(&filter).await,
-                    },
-                    Err(_) => direct_poll(&filter).await,
-                };
-                let wb = format_waybar_payload(&st, show_disconnected);
-                println!("{}", serde_json::to_string(&wb).unwrap_or_default());
-                Ok(())
+                print_snapshot(Snapshot::Waybar { show_disconnected }, &filter).await
             }
         }
         Command::Set { key, value } => match key.as_str() {
             "limit80" => async {
-                if let Ok(bus) = Connection::session().await {
-                    if let Ok(proxy) = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await
-                    {
-                        match proxy
-                            .call::<_, _, String>("SetChargeLimit", &(value.clone(),))
-                            .await
-                        {
-                            Ok(payload) => {
-                                println!("{payload}");
-                                return Ok(());
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                if !msg.contains("ServiceUnknown") && !msg.contains("not provided")
-                                {
-                                    return Err(msg);
-                                }
-                            }
-                        }
-                    }
+                if let Some(payload) = hardware_command("SetChargeLimit", &(&value,)).await? {
+                    println!("{payload}");
+                    return Ok(());
                 }
                 let sys_bus = Connection::system().await.map_err(|e| e.to_string())?;
                 let ctrl = BluezBackend::new(sys_bus, String::new())
                     .set_charge_limit(&value)
-                    .await?;
+                    .await
+                    .map_err(|e| e.to_string())?;
                 println!("{}", serde_json::to_string(&ctrl).unwrap_or_default());
                 Ok(())
             }
@@ -213,10 +170,8 @@ async fn main() {
                     "false" | "0" | "off" => false,
                     _ => return Err(format!("Expected true/false, got {value:?}")),
                 };
-                let bus = Connection::session().await.map_err(|e| e.to_string())?;
-                let proxy = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let bus = client::session().await.map_err(|e| e.to_string())?;
+                let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
                 let res: bool = proxy
                     .call("SetNotifications", &(enabled,))
                     .await
@@ -229,28 +184,15 @@ async fn main() {
         },
         Command::Do { action } => match action.as_str() {
             "stop-charging" => async {
-                if let Ok(bus) = Connection::session().await {
-                    if let Ok(proxy) = zbus::Proxy::new(&bus, BUS_NAME, OBJ_PATH, IFACE_NAME).await
-                    {
-                        match proxy.call::<_, _, String>("StopCharging", &()).await {
-                            Ok(payload) => {
-                                println!("{payload}");
-                                return Ok(());
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                if !msg.contains("ServiceUnknown") && !msg.contains("not provided")
-                                {
-                                    return Err(msg);
-                                }
-                            }
-                        }
-                    }
+                if let Some(payload) = hardware_command("StopCharging", &()).await? {
+                    println!("{payload}");
+                    return Ok(());
                 }
                 let sys_bus = Connection::system().await.map_err(|e| e.to_string())?;
                 BluezBackend::new(sys_bus, String::new())
                     .stop_charging()
-                    .await?;
+                    .await
+                    .map_err(|e| e.to_string())?;
                 println!("{}", json!({"stopped": true}));
                 Ok(())
             }

@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
-use zbus::{Connection, interface};
+use zbus::{Connection, fdo, interface};
 
 use crate::icon::{ICON_SIZE, IconPalette, render_tray_icon};
 use crate::protocol::KeyboardState;
@@ -120,6 +122,40 @@ impl DBusMenu {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
     }
+
+    // The menu is flat. Keep the root first, followed by its children in display order.
+    fn items(&self, property_names: &[String]) -> Vec<MenuItem> {
+        let mut items = build_menu_items(&self.state.read().unwrap());
+        let root = HashMap::from([("children-display".to_string(), ov_str("submenu"))]);
+        items.insert(0, (MENU_ID_ROOT, root, Vec::new()));
+        if !property_names.is_empty() {
+            for (_, props, _) in &mut items {
+                props.retain(|name, _| property_names.contains(name));
+            }
+        }
+        items
+    }
+
+    // Return whether the ID exists, even for non-actionable items and non-click events.
+    fn handle_event(&self, items: &[MenuItem], id: i32, event: &str) -> bool {
+        let Some((_, props, _)) = items.iter().find(|item| item.0 == id) else {
+            return false;
+        };
+        if event == "clicked"
+            && props.get("enabled") == Some(&ov_bool(true))
+            && props.get("visible") == Some(&ov_bool(true))
+        {
+            let _ = self.tx.send(TrayCommand::MenuAction(id));
+        }
+        true
+    }
+}
+
+fn group_errors(count: usize, missing: Vec<i32>) -> fdo::Result<Vec<i32>> {
+    if count > 0 && missing.len() == count {
+        return Err(fdo::Error::InvalidArgs("No matching menu items".into()));
+    }
+    Ok(missing)
 }
 
 #[interface(name = "com.canonical.dbusmenu")]
@@ -147,72 +183,75 @@ impl DBusMenu {
     fn get_layout(
         &self,
         parent_id: i32,
-        _recursion_depth: i32,
-        _property_names: Vec<String>,
-    ) -> (u32, MenuItem) {
+        recursion_depth: i32,
+        property_names: Vec<String>,
+    ) -> fdo::Result<(u32, MenuItem)> {
         let rev = self.revision.load(std::sync::atomic::Ordering::Relaxed);
-        let children: Vec<OwnedValue> = if parent_id == MENU_ID_ROOT {
-            let st = self.state.read().unwrap().clone();
-            build_menu_items(&st)
-                .into_iter()
+        let mut items = self.items(&property_names).into_iter();
+        let mut parent = items
+            .find(|(id, _, _)| *id == parent_id)
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("Unknown menu item {parent_id}")))?;
+        if parent_id == MENU_ID_ROOT && recursion_depth != 0 {
+            parent.2 = items
                 .map(|item| OwnedValue::try_from(Value::from(item)).unwrap())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut root_props = HashMap::new();
-        root_props.insert("children-display".to_string(), ov_str("submenu"));
-        (rev, (parent_id, root_props, children))
+                .collect();
+        }
+        Ok((rev, parent))
     }
 
     fn get_group_properties(
         &self,
         ids: Vec<i32>,
-        _property_names: Vec<String>,
+        property_names: Vec<String>,
     ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-        let st = self.state.read().unwrap().clone();
-        let by_id: HashMap<i32, HashMap<String, OwnedValue>> = build_menu_items(&st)
-            .into_iter()
-            .map(|(id, props, _)| (id, props))
-            .collect();
+        let items = self.items(&property_names);
+        if ids.is_empty() {
+            return items.into_iter().map(|(id, props, _)| (id, props)).collect();
+        }
         ids.into_iter()
-            .filter_map(|id| by_id.get(&id).cloned().map(|p| (id, p)))
+            .filter_map(|id| {
+                let (_, props, _) = items.iter().find(|item| item.0 == id)?;
+                Some((id, props.clone()))
+            })
             .collect()
     }
 
     fn get_property(&self, item_id: i32, name: String) -> OwnedValue {
-        let st = self.state.read().unwrap().clone();
-        for (id, props, _) in build_menu_items(&st) {
-            if id == item_id {
-                if let Some(val) = props.get(&name) {
-                    return val.try_clone().unwrap_or_else(|_| ov_str(""));
-                }
-            }
-        }
-        ov_str("")
+        self.items(&[])
+            .into_iter()
+            .find(|item| item.0 == item_id)
+            .and_then(|(_, mut props, _)| props.remove(&name))
+            .unwrap_or_else(|| ov_str(""))
     }
 
     fn event(&self, item_id: i32, event_id: String, _data: Value<'_>, _timestamp: u32) {
-        if event_id == "clicked" {
-            let _ = self.tx.send(TrayCommand::MenuAction(item_id));
-        }
+        self.handle_event(&self.items(&[]), item_id, &event_id);
     }
 
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> fdo::Result<Vec<i32>> {
+        let items = self.items(&[]);
+        let count = events.len();
+        let mut missing = Vec::new();
         for (item_id, event_id, _, _) in events {
-            if event_id == "clicked" {
-                let _ = self.tx.send(TrayCommand::MenuAction(item_id));
+            if !self.handle_event(&items, item_id, &event_id) {
+                missing.push(item_id);
             }
         }
-        Vec::new()
+        group_errors(count, missing)
     }
 
     fn about_to_show(&self, _item_id: i32) -> bool {
         false
     }
 
-    fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
-        (Vec::new(), Vec::new())
+    fn about_to_show_group(&self, ids: Vec<i32>) -> fdo::Result<(Vec<i32>, Vec<i32>)> {
+        let items = self.items(&[]);
+        let count = ids.len();
+        let missing = ids
+            .into_iter()
+            .filter(|id| !items.iter().any(|item| item.0 == *id))
+            .collect();
+        Ok((Vec::new(), group_errors(count, missing)?))
     }
 
     #[zbus(signal)]
@@ -388,11 +427,11 @@ impl StatusNotifierItem {
 }
 
 pub async fn register_tray_item(session_bus: &Connection, service_name: &str) -> bool {
-    let Ok(proxy) = zbus::Proxy::new(session_bus, SNW_BUS, SNW_PATH, SNW_IFACE).await else {
-        return false;
+    let register = async {
+        let proxy = zbus::Proxy::new(session_bus, SNW_BUS, SNW_PATH, SNW_IFACE).await?;
+        proxy
+            .call::<_, _, ()>("RegisterStatusNotifierItem", &(service_name,))
+            .await
     };
-    proxy
-        .call::<_, _, ()>("RegisterStatusNotifierItem", &(service_name,))
-        .await
-        .is_ok()
+    matches!(timeout(Duration::from_secs(1), register).await, Ok(Ok(())))
 }

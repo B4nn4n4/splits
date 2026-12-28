@@ -1,9 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::protocol::KeyboardState;
 
+/// A keyboard's title and its "Left", "Right" or "charger".
+type Subject = (String, &'static str);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
+    subject: Subject,
     pub urgency: &'static str,
     pub summary: String,
     pub body: String,
@@ -12,8 +16,9 @@ pub struct Alert {
 pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
-    low_notified: HashSet<&'static str>,
-    locked_notified: bool,
+    notified: HashSet<Subject>,
+    /// Halves that charge, with their last level.
+    charging: HashMap<Subject, u8>,
 }
 
 impl NotificationTracker {
@@ -21,16 +26,13 @@ impl NotificationTracker {
         Self {
             low_threshold,
             reset_margin,
-            low_notified: HashSet::new(),
-            locked_notified: false,
+            notified: HashSet::new(),
+            charging: HashMap::new(),
         }
     }
 
     pub fn evaluate(&mut self, state: &KeyboardState) -> Vec<Alert> {
-        if !state.notifications_enabled || !state.connected {
-            if !state.connected {
-                self.locked_notified = false;
-            }
+        if !state.connected {
             return Vec::new();
         }
 
@@ -48,13 +50,24 @@ impl NotificationTracker {
             let Some(level) = half.level else {
                 continue;
             };
-            if half.charging == Some(true)
-                || level > self.low_threshold.saturating_add(self.reset_margin)
+            let subject = (title.to_string(), label);
+            // A missed read says nothing about charging, but a falling level does.
+            let charging = half
+                .charging
+                .unwrap_or_else(|| self.charging.get(&subject).is_some_and(|&l| level >= l));
+            if charging {
+                self.charging.insert(subject.clone(), level);
+            } else {
+                self.charging.remove(&subject);
+            }
+            if charging || level > self.low_threshold.saturating_add(self.reset_margin) {
+                self.notified.remove(&subject);
+            } else if state.notifications_enabled
+                && level <= self.low_threshold
+                && self.notified.insert(subject.clone())
             {
-                self.low_notified.remove(label);
-            } else if level <= self.low_threshold && !self.low_notified.contains(label) {
-                self.low_notified.insert(label);
                 alerts.push(Alert {
+                    subject,
                     urgency: if level <= 10 { "critical" } else { "normal" },
                     summary: format!("{title}: {label} battery low ({level}%)"),
                     body: format!(
@@ -65,21 +78,28 @@ impl NotificationTracker {
             }
         }
 
+        let subject = (title.to_string(), "charger");
         if state.charger.is_locked {
-            if !self.locked_notified {
-                self.locked_notified = true;
+            if state.notifications_enabled && self.notified.insert(subject.clone()) {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
+                    subject,
                     urgency: "critical",
                     summary: format!("{title}: charger locked ({reason})"),
                     body: "Disconnect power and inspect the keyboard charger state.".to_string(),
                 });
             }
-        } else {
-            self.locked_notified = false;
+        } else if state.charger.supported {
+            // A missed control read gives us no evidence that the lock cleared.
+            self.notified.remove(&subject);
         }
 
         alerts
+    }
+
+    /// Raise this alert again on the next poll if it still applies.
+    pub fn undelivered(&mut self, alert: &Alert) {
+        self.notified.remove(&alert.subject);
     }
 }
 
@@ -87,6 +107,147 @@ impl NotificationTracker {
 mod tests {
     use super::*;
     use crate::protocol::{HalfBattery, HatsuChargerState};
+
+    fn low_and_locked() -> KeyboardState {
+        let mut state = KeyboardState {
+            connected: true,
+            left: HalfBattery {
+                available: true,
+                level: Some(20),
+                charging: Some(false),
+                ..Default::default()
+            },
+            charger: HatsuChargerState {
+                supported: true,
+                mode: Some("locked".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.refresh_derived();
+        state
+    }
+
+    #[test]
+    fn recovery_while_muted_rearms_alerts_without_consuming_them() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_and_locked();
+        let first = tracker.evaluate(&state);
+        assert_eq!(first.len(), 2);
+
+        state.notifications_enabled = false;
+        state.left.level = Some(26);
+        state.charger.mode = Some("armed".into());
+        state.refresh_derived();
+        assert!(tracker.evaluate(&state).is_empty());
+
+        state = low_and_locked();
+        state.notifications_enabled = false;
+        assert!(tracker.evaluate(&state).is_empty());
+        state.notifications_enabled = true;
+        assert_eq!(tracker.evaluate(&state), first);
+        assert!(tracker.evaluate(&state).is_empty());
+    }
+
+    #[test]
+    fn charging_while_muted_rearms_only_the_charging_half() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_and_locked();
+        state.right = state.left.clone();
+        state.right.level = Some(10);
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 3);
+
+        state.notifications_enabled = false;
+        state.left.level = Some(25);
+        state.right.charging = Some(true);
+        assert!(tracker.evaluate(&state).is_empty());
+        state.notifications_enabled = true;
+        state.left.level = Some(20);
+        state.right.charging = Some(false);
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].summary.contains("Right battery low (10%)"));
+        assert_eq!(alerts[0].urgency, "critical");
+    }
+
+    #[test]
+    fn a_missed_control_read_does_not_repeat_a_lock_warning() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let state = low_and_locked();
+        assert_eq!(tracker.evaluate(&state).len(), 2);
+        let mut missed = state.clone();
+        missed.charger = HatsuChargerState::default();
+        for _ in 0..3 {
+            assert!(tracker.evaluate(&missed).is_empty());
+            assert!(tracker.evaluate(&state).is_empty());
+        }
+
+        let mut unlocked = state.clone();
+        unlocked.charger.mode = Some("armed".into());
+        unlocked.refresh_derived();
+        assert!(tracker.evaluate(&unlocked).is_empty());
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].summary.contains("charger locked"));
+    }
+
+    #[test]
+    fn missing_levels_and_sleep_do_not_rearm_alerts() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let state = low_and_locked();
+        assert_eq!(tracker.evaluate(&state).len(), 2);
+        let mut missed = state.clone();
+        missed.left.level = None;
+        assert!(tracker.evaluate(&missed).is_empty());
+        missed.left.available = false;
+        missed.left.level = Some(90);
+        assert!(tracker.evaluate(&missed).is_empty());
+        assert!(tracker.evaluate(&state).is_empty());
+
+        assert!(tracker.evaluate(&KeyboardState::default()).is_empty());
+        for _ in 0..3 {
+            assert!(tracker.evaluate(&state).is_empty());
+        }
+    }
+
+    #[test]
+    fn each_keyboard_gets_its_own_alerts() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut zen = low_and_locked();
+        zen.model = Some("Corneish Zen".into());
+        let mut hatsu = low_and_locked();
+        hatsu.model = Some("Hatsu".into());
+        assert_eq!(tracker.evaluate(&zen).len(), 2);
+        assert_eq!(tracker.evaluate(&hatsu).len(), 2);
+        assert!(tracker.evaluate(&zen).is_empty());
+    }
+
+    #[test]
+    fn a_missed_charging_status_counts_as_charging_until_the_level_drops() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_and_locked();
+        state.charger = HatsuChargerState::default();
+        for charging in [Some(true), None, Some(true), None] {
+            state.left.charging = charging;
+            assert!(tracker.evaluate(&state).is_empty(), "{charging:?}");
+        }
+        state.left.level = Some(19);
+        assert_eq!(tracker.evaluate(&state).len(), 1);
+        assert!(tracker.evaluate(&state).is_empty());
+
+        // Charged from 5% while the computer slept, then used without a status.
+        state.left.charging = Some(true);
+        state.left.level = Some(5);
+        assert!(tracker.evaluate(&state).is_empty());
+        state.left.charging = None;
+        for level in [72, 71, 21] {
+            state.left.level = Some(level);
+            assert!(tracker.evaluate(&state).is_empty(), "{level}");
+        }
+        state.left.level = Some(20);
+        assert_eq!(tracker.evaluate(&state).len(), 1);
+    }
 
     #[test]
     fn debounces_low_battery_and_charger_lock() {

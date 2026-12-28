@@ -1,6 +1,7 @@
 {
   lib,
   rustPlatform,
+  dbus,
   pkg-config,
   wrapGAppsHook4,
   gtk4,
@@ -21,6 +22,7 @@ rustPlatform.buildRustPackage {
       ./Cargo.toml
       ./Cargo.lock
       ./src
+      ./tests
     ];
   };
 
@@ -32,6 +34,9 @@ rustPlatform.buildRustPackage {
     pkg-config
     wrapGAppsHook4
   ];
+
+  # The tests talk to a private dbus-daemon.
+  nativeCheckInputs = [ dbus ];
 
   buildInputs = [
     gtk4

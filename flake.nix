@@ -26,6 +26,8 @@
         }
       );
 
+      checks = forAllSystems (pkgs: import ./nix/checks.nix { inherit pkgs nixpkgs self; });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           nativeBuildInputs = [
@@ -33,7 +35,13 @@
             pkgs.rustc
             pkgs.rustfmt
             pkgs.clippy
+            pkgs.dbus
             pkgs.pkg-config
+            # For scripts/verify.sh and scripts/check-popover.sh
+            pkgs.bubblewrap
+            pkgs.grim
+            pkgs.sway
+            pkgs.wtype
           ];
           buildInputs = [
             pkgs.gtk4
