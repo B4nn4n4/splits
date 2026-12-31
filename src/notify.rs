@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::protocol::KeyboardState;
 
@@ -19,6 +19,44 @@ pub struct Alert {
     pub body: String,
 }
 
+/// What happened to one subject, with the poll of each event so that two histories
+/// of the same subject can be joined in the order things happened.
+#[derive(Default)]
+struct History {
+    /// The alerts raised since the last recovery.
+    sent: HashMap<Urgency, u64>,
+    recovered: u64,
+    /// The last battery reading, with its level if the half was charging.
+    charging: (u64, Option<u8>),
+}
+
+impl History {
+    fn recover(&mut self, poll: u64) {
+        self.sent.clear();
+        self.recovered = poll;
+    }
+
+    // Keep the normal alert recorded while a critical one is in flight.
+    // Once critical, suppress both urgencies until the subject recovers.
+    fn record(&mut self, urgency: Urgency, poll: u64) -> bool {
+        if self.sent.contains_key(&Urgency::Critical) || self.sent.contains_key(&urgency) {
+            return false;
+        }
+        self.sent.insert(urgency, poll);
+        true
+    }
+
+    fn join(&mut self, other: History) {
+        for (urgency, poll) in other.sent {
+            let sent = self.sent.entry(urgency).or_default();
+            *sent = poll.max(*sent);
+        }
+        self.recovered = self.recovered.max(other.recovered);
+        self.sent.retain(|_, poll| *poll > self.recovered);
+        self.charging = self.charging.max(other.charging);
+    }
+}
+
 pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
@@ -26,9 +64,11 @@ pub struct NotificationTracker {
     addresses: Vec<Option<String>>,
     /// The keyboard last seen with each title.
     last_seen: HashMap<String, usize>,
-    notified: HashMap<Subject, HashSet<Urgency>>,
-    /// Halves that charge, with their last level.
-    charging: HashMap<Subject, u8>,
+    /// Keyboards that turned out to be another one, for alerts still in flight.
+    joined: HashMap<usize, usize>,
+    history: HashMap<Subject, History>,
+    /// Counts the evaluated states.
+    poll: u64,
 }
 
 impl NotificationTracker {
@@ -38,8 +78,9 @@ impl NotificationTracker {
             reset_margin,
             addresses: Vec::new(),
             last_seen: HashMap::new(),
-            notified: HashMap::new(),
-            charging: HashMap::new(),
+            joined: HashMap::new(),
+            history: HashMap::new(),
+            poll: 0,
         }
     }
 
@@ -49,12 +90,19 @@ impl NotificationTracker {
     fn identify(&mut self, title: &str, address: Option<&str>) -> usize {
         let last = self.last_seen.get(title).copied();
         let known = match address {
-            Some(_) => self
-                .addresses
-                .iter()
-                .position(|known| known.as_deref() == address)
+            Some(_) => {
+                let known = self
+                    .addresses
+                    .iter()
+                    .position(|known| known.as_deref() == address);
+                let usb_only = last.filter(|&id| self.addresses[id].is_none());
+                if let (Some(id), Some(usb_only)) = (known, usb_only) {
+                    // Its title changed, so USB alone could not tell it was this one.
+                    self.join(usb_only, id);
+                }
                 // Its first time on Bluetooth. Keep what it did on USB.
-                .or(last.filter(|&id| self.addresses[id].is_none())),
+                known.or(usb_only)
+            }
             None => last,
         };
         let id = known.unwrap_or_else(|| {
@@ -68,11 +116,13 @@ impl NotificationTracker {
         id
     }
 
-    // Keep the normal alert recorded while a critical one is in flight.
-    // Once critical, suppress both urgencies until the subject recovers.
-    fn record(&mut self, subject: &Subject, urgency: Urgency) -> bool {
-        let sent = self.notified.entry(*subject).or_default();
-        !sent.contains(&Urgency::Critical) && sent.insert(urgency)
+    fn join(&mut self, from: usize, into: usize) {
+        for label in ["Left", "Right", "charger"] {
+            if let Some(history) = self.history.remove(&(from, label)) {
+                self.history.entry((into, label)).or_default().join(history);
+            }
+        }
+        self.joined.insert(from, into);
     }
 
     pub fn evaluate(&mut self, state: &KeyboardState) -> Vec<Alert> {
@@ -80,6 +130,8 @@ impl NotificationTracker {
             return Vec::new();
         }
 
+        self.poll += 1;
+        let poll = self.poll;
         let mut alerts = Vec::new();
         let title = state
             .model
@@ -96,24 +148,21 @@ impl NotificationTracker {
                 continue;
             };
             let subject = (keyboard, label);
+            let history = self.history.entry(subject).or_default();
             // A missed read says nothing about charging, but a falling level does.
             let charging = half
                 .charging
-                .unwrap_or_else(|| self.charging.get(&subject).is_some_and(|&l| level >= l));
-            if charging {
-                self.charging.insert(subject, level);
-            } else {
-                self.charging.remove(&subject);
-            }
+                .unwrap_or_else(|| history.charging.1.is_some_and(|l| level >= l));
+            history.charging = (poll, charging.then_some(level));
             if charging || level > self.low_threshold.saturating_add(self.reset_margin) {
-                self.notified.remove(&subject);
+                history.recover(poll);
             } else if state.notifications_enabled && level <= self.low_threshold {
                 let urgency = if level <= 10 {
                     Urgency::Critical
                 } else {
                     Urgency::Normal
                 };
-                if !self.record(&subject, urgency) {
+                if !history.record(urgency, poll) {
                     continue;
                 }
                 alerts.push(Alert {
@@ -129,8 +178,9 @@ impl NotificationTracker {
         }
 
         let subject = (keyboard, "charger");
+        let history = self.history.entry(subject).or_default();
         if state.charger.is_locked {
-            if state.notifications_enabled && self.record(&subject, Urgency::Critical) {
+            if state.notifications_enabled && history.record(Urgency::Critical, poll) {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
                     subject,
@@ -141,7 +191,7 @@ impl NotificationTracker {
             }
         } else if state.charger.supported {
             // A missed control read gives us no evidence that the lock cleared.
-            self.notified.remove(&subject);
+            history.recover(poll);
         }
 
         alerts
@@ -149,11 +199,10 @@ impl NotificationTracker {
 
     /// Raise this alert again on the next poll if it still applies.
     pub fn undelivered(&mut self, alert: &Alert) {
-        if let Some(sent) = self.notified.get_mut(&alert.subject) {
-            sent.remove(&alert.urgency);
-            if sent.is_empty() {
-                self.notified.remove(&alert.subject);
-            }
+        let (keyboard, label) = alert.subject;
+        let keyboard = self.joined.get(&keyboard).copied().unwrap_or(keyboard);
+        if let Some(history) = self.history.get_mut(&(keyboard, label)) {
+            history.sent.remove(&alert.urgency);
         }
     }
 }
@@ -427,6 +476,102 @@ mod tests {
         assert!(tracker.evaluate(&charged).is_empty());
         assert_eq!(tracker.evaluate(&usb), alerts[..1]);
         assert!(tracker.evaluate(&ble).is_empty());
+    }
+
+    const ADDRESS: Option<&str> = Some("AA:BB:CC:DD:EE:01");
+
+    /// A Hatsu whose Bluetooth name does not tell its model yet.
+    fn unnamed(address: Option<&str>, level: u8) -> KeyboardState {
+        let mut state = low_battery();
+        state.name = Some("ZMK Keyboard".into());
+        state.ble_address = address.map(Into::into);
+        state.left.level = Some(level);
+        state
+    }
+
+    fn hatsu_battery(address: Option<&str>, level: u8) -> KeyboardState {
+        KeyboardState {
+            model: Some("Hatsu".into()),
+            ..unnamed(address, level)
+        }
+    }
+
+    #[test]
+    fn a_usb_warning_under_a_new_title_is_not_repeated_over_bluetooth() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        assert!(tracker.evaluate(&unnamed(ADDRESS, 80)).is_empty());
+        let alerts = tracker.evaluate(&hatsu_battery(None, 17));
+        assert_eq!(alerts.len(), 1);
+        let both = hatsu_battery(ADDRESS, 17);
+        assert!(tracker.evaluate(&both).is_empty());
+        // The answer to the USB alert may arrive after the histories are joined.
+        tracker.undelivered(&alerts[0]);
+        assert_eq!(tracker.evaluate(&both).len(), 1);
+        for state in [hatsu_battery(None, 17), unnamed(ADDRESS, 17), both] {
+            assert!(tracker.evaluate(&state).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_usb_recovery_under_a_new_title_rearms_the_bluetooth_warning() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        assert_eq!(tracker.evaluate(&unnamed(ADDRESS, 17)).len(), 1);
+        assert!(tracker.evaluate(&hatsu_battery(None, 80)).is_empty());
+        let low = hatsu_battery(ADDRESS, 17);
+        assert_eq!(tracker.evaluate(&low).len(), 1);
+        assert!(tracker.evaluate(&low).is_empty());
+    }
+
+    #[test]
+    fn an_older_usb_history_does_not_undo_what_bluetooth_saw_later() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        assert_eq!(tracker.evaluate(&hatsu_battery(None, 17)).len(), 1);
+        assert!(tracker.evaluate(&unnamed(ADDRESS, 80)).is_empty());
+        assert_eq!(tracker.evaluate(&hatsu_battery(ADDRESS, 17)).len(), 1);
+
+        let mut tracker = NotificationTracker::new(20, 5);
+        assert!(tracker.evaluate(&hatsu_battery(None, 80)).is_empty());
+        assert_eq!(tracker.evaluate(&unnamed(ADDRESS, 17)).len(), 1);
+        assert!(tracker.evaluate(&hatsu_battery(ADDRESS, 17)).is_empty());
+    }
+
+    #[test]
+    fn usb_under_a_new_title_rearms_only_what_it_saw_recover() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut before = low_and_locked();
+        before.right = before.left.clone();
+        before.ble_address = ADDRESS.map(Into::into);
+        assert_eq!(tracker.evaluate(&before).len(), 3);
+
+        // USB does not report the charger, and 23% is not a recovery.
+        let mut usb = hatsu_battery(None, 80);
+        usb.right = usb.left.clone();
+        usb.right.level = Some(23);
+        assert!(tracker.evaluate(&usb).is_empty());
+
+        let mut both = hatsu(ADDRESS);
+        both.right = both.left.clone();
+        let alerts = tracker.evaluate(&both);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].summary.contains("Left battery low"));
+    }
+
+    #[test]
+    fn a_missed_charging_status_continues_from_the_latest_reading_of_either_title() {
+        for (over_bluetooth, over_usb, alerts) in [(true, false, 1), (false, true, 0)] {
+            let mut tracker = NotificationTracker::new(20, 5);
+            let mut bluetooth = unnamed(ADDRESS, 12);
+            bluetooth.left.charging = Some(over_bluetooth);
+            let mut usb = hatsu_battery(None, 13);
+            usb.left.charging = Some(over_usb);
+            for mut state in [bluetooth, usb] {
+                state.notifications_enabled = false;
+                assert!(tracker.evaluate(&state).is_empty());
+            }
+            let mut missed = hatsu_battery(ADDRESS, 14);
+            missed.left.charging = None;
+            assert_eq!(tracker.evaluate(&missed).len(), alerts);
+        }
     }
 
     #[test]
