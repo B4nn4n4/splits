@@ -27,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 # Supply Sway with a virtual keyboard for focus loss on close and a pointer
-# for the held-click tests. Only Sway sees this display. GTK uses Wayland.
+# for the held-click tests. Only Sway and xdotool use X11. GTK uses Wayland.
 coproc { exec Xvfb -displayfd 1 -screen 0 1280x720x24 -nolisten tcp 2>"$runtime/xvfb.log"; }
 xserver=$COPROC_PID
 if ! read -r -t 5 display <&"${COPROC[0]}"; then
@@ -45,12 +45,10 @@ for ((i = 0; i < 200; i++)); do
             cargo test --locked --test popover -- --exact --ignored second_activation_closes_cleanly \
                 | tee "$runtime/result"
             grep -q "1 passed" "$runtime/result"
-            ipc=("$runtime"/sway-ipc.*.sock)
-            [[ ${#ipc[@]} == 1 && -S "${ipc[0]}" ]]
-            export SPLITS_TEST_SWAYSOCK="${ipc[0]}"
+            export SPLITS_TEST_XDISPLAY=":$display"
             cargo test --locked --test daemon -- --ignored --test-threads=1 gtk_held_ \
                 | tee "$runtime/gestures"
-            grep -Fq "test result: ok. 2 passed;" "$runtime/gestures"
+            grep -Fq "test result: ok. 4 passed;" "$runtime/gestures"
             exit
         fi
     done

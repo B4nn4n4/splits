@@ -41,6 +41,7 @@
             pkgs.bubblewrap
             pkgs.grim
             pkgs.sway
+            pkgs.xdotool
             pkgs.xvfb
           ];
           buildInputs = [

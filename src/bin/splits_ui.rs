@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -523,13 +524,28 @@ fn main() {
 
         // Escape key closes popover
         let key_ctrl = EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        // Replacing a focused control can move focus to the new keyboard's
+        // switch. A held key must not activate it through auto-repeat.
+        let held = Rc::new(RefCell::new(HashSet::new()));
+        let pressed = held.clone();
         let win_esc = win.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        key_ctrl.connect_key_pressed(move |_, key, code, _| {
             if key == Key::Escape {
                 win_esc.close();
                 return glib::Propagation::Stop;
             }
+            if matches!(
+                key,
+                Key::space | Key::KP_Space | Key::Return | Key::KP_Enter | Key::ISO_Enter
+            ) && !pressed.borrow_mut().insert(code)
+            {
+                return glib::Propagation::Stop;
+            }
             glib::Propagation::Proceed
+        });
+        key_ctrl.connect_key_released(move |_, _, code, _| {
+            held.borrow_mut().remove(&code);
         });
         win.add_controller(key_ctrl);
 
