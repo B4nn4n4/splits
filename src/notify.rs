@@ -5,10 +5,16 @@ use crate::protocol::KeyboardState;
 /// A keyboard's title and its "Left", "Right" or "charger".
 type Subject = (String, &'static str);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Urgency {
+    Normal,
+    Critical,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     subject: Subject,
-    pub urgency: &'static str,
+    pub urgency: Urgency,
     pub summary: String,
     pub body: String,
 }
@@ -16,7 +22,7 @@ pub struct Alert {
 pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
-    notified: HashMap<Subject, HashSet<&'static str>>,
+    notified: HashMap<Subject, HashSet<Urgency>>,
     /// Halves that charge, with their last level.
     charging: HashMap<Subject, u8>,
 }
@@ -33,9 +39,9 @@ impl NotificationTracker {
 
     // Keep the normal alert recorded while a critical one is in flight.
     // Once critical, suppress both urgencies until the subject recovers.
-    fn record(&mut self, subject: &Subject, urgency: &'static str) -> bool {
+    fn record(&mut self, subject: &Subject, urgency: Urgency) -> bool {
         let sent = self.notified.entry(subject.clone()).or_default();
-        !sent.contains("critical") && sent.insert(urgency)
+        !sent.contains(&Urgency::Critical) && sent.insert(urgency)
     }
 
     pub fn evaluate(&mut self, state: &KeyboardState) -> Vec<Alert> {
@@ -70,7 +76,11 @@ impl NotificationTracker {
             if charging || level > self.low_threshold.saturating_add(self.reset_margin) {
                 self.notified.remove(&subject);
             } else if state.notifications_enabled && level <= self.low_threshold {
-                let urgency = if level <= 10 { "critical" } else { "normal" };
+                let urgency = if level <= 10 {
+                    Urgency::Critical
+                } else {
+                    Urgency::Normal
+                };
                 if !self.record(&subject, urgency) {
                     continue;
                 }
@@ -88,11 +98,11 @@ impl NotificationTracker {
 
         let subject = (title.to_string(), "charger");
         if state.charger.is_locked {
-            if state.notifications_enabled && self.record(&subject, "critical") {
+            if state.notifications_enabled && self.record(&subject, Urgency::Critical) {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
                     subject,
-                    urgency: "critical",
+                    urgency: Urgency::Critical,
                     summary: format!("{title}: charger locked ({reason})"),
                     body: "Disconnect power and inspect the keyboard charger state.".to_string(),
                 });
@@ -108,7 +118,7 @@ impl NotificationTracker {
     /// Raise this alert again on the next poll if it still applies.
     pub fn undelivered(&mut self, alert: &Alert) {
         if let Some(sent) = self.notified.get_mut(&alert.subject) {
-            sent.remove(alert.urgency);
+            sent.remove(&alert.urgency);
             if sent.is_empty() {
                 self.notified.remove(&alert.subject);
             }
@@ -155,14 +165,14 @@ mod tests {
         state.right = state.left.clone();
         let normal = tracker.evaluate(&state);
         assert_eq!(normal.len(), 2);
-        assert!(normal.iter().all(|alert| alert.urgency == "normal"));
+        assert!(normal.iter().all(|alert| alert.urgency == Urgency::Normal));
         state.left.level = Some(11);
         assert!(tracker.evaluate(&state).is_empty());
 
         state.left.level = Some(10);
         let critical = tracker.evaluate(&state);
         assert_eq!(critical.len(), 1);
-        assert_eq!(critical[0].urgency, "critical");
+        assert_eq!(critical[0].urgency, Urgency::Critical);
         assert!(critical[0].summary.contains("Left battery low (10%)"));
         for level in [9, 11, 10] {
             state.left.level = Some(level);
@@ -171,7 +181,7 @@ mod tests {
         state.right.level = Some(8);
         let critical = tracker.evaluate(&state);
         assert_eq!(critical.len(), 1);
-        assert_eq!(critical[0].urgency, "critical");
+        assert_eq!(critical[0].urgency, Urgency::Critical);
         assert!(critical[0].summary.contains("Right battery low (8%)"));
         assert!(tracker.evaluate(&state).is_empty());
     }
@@ -183,7 +193,7 @@ mod tests {
         state.left.level = Some(10);
         let alerts = tracker.evaluate(&state);
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].urgency, "critical");
+        assert_eq!(alerts[0].urgency, Urgency::Critical);
         for level in [10, 9, 15, 10] {
             state.left.level = Some(level);
             assert!(tracker.evaluate(&state).is_empty());
@@ -194,11 +204,11 @@ mod tests {
     fn an_undelivered_escalation_retries_only_the_critical_alert() {
         let mut tracker = NotificationTracker::new(20, 5);
         let mut state = low_battery();
-        assert_eq!(tracker.evaluate(&state)[0].urgency, "normal");
+        assert_eq!(tracker.evaluate(&state)[0].urgency, Urgency::Normal);
         state.left.level = Some(10);
         let alerts = tracker.evaluate(&state);
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].urgency, "critical");
+        assert_eq!(alerts[0].urgency, Urgency::Critical);
         tracker.undelivered(&alerts[0]);
         state.left.level = Some(11);
         assert!(tracker.evaluate(&state).is_empty());
@@ -258,7 +268,7 @@ mod tests {
         let alerts = tracker.evaluate(&state);
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].summary.contains("Right battery low (10%)"));
-        assert_eq!(alerts[0].urgency, "critical");
+        assert_eq!(alerts[0].urgency, Urgency::Critical);
     }
 
     #[test]
@@ -376,7 +386,7 @@ mod tests {
         state.refresh_derived();
         let a2 = tracker.evaluate(&state);
         assert_eq!(a2.len(), 1);
-        assert_eq!(a2[0].urgency, "critical");
+        assert_eq!(a2[0].urgency, Urgency::Critical);
         assert!(a2[0].summary.contains("charger locked"));
     }
 }

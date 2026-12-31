@@ -14,7 +14,7 @@ use zbus::{Connection, MatchRule, MessageStream, interface};
 use crate::ble::{BATTERY_IFACE, BLUEZ_BUS, BluezBackend, CommandError};
 use crate::client;
 use crate::icon::IconPalette;
-use crate::notify::{Alert, NotificationTracker};
+use crate::notify::{Alert, NotificationTracker, Urgency};
 use crate::protocol::{KeyboardState, merge_keyboard_states};
 use crate::tray::{
     DBusMenu, MENU_ID_LIMIT_TOGGLE, MENU_ID_NOTIFICATIONS, MENU_ID_OPEN, MENU_ID_REFRESH,
@@ -143,11 +143,10 @@ impl DaemonCore {
     }
 
     /// Returns false if no notification service took the message.
-    async fn send_notification(&self, urgency: &str, summary: &str, body: &str) -> bool {
+    async fn send_notification(&self, urgency: Urgency, summary: &str, body: &str) -> bool {
         let urgency_byte: u8 = match urgency {
-            "low" => 0,
-            "critical" => 2,
-            _ => 1,
+            Urgency::Normal => 1,
+            Urgency::Critical => 2,
         };
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         hints.insert("urgency", Value::from(urgency_byte));
@@ -317,7 +316,7 @@ impl DaemonCore {
                 if let Err(err) = res {
                     eprintln!("splitsd: menu action {id} failed: {err}");
                     self.send_notification(
-                        "normal",
+                        Urgency::Normal,
                         "ZMK Keyboard action failed",
                         &err.to_string(),
                     )
