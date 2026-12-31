@@ -29,6 +29,7 @@ struct Desktop {
     system: PrivateBus,
     keyboard: FakeDevice,
     left: Arc<Attribute>,
+    right: Arc<Attribute>,
     charger: Arc<Attribute>,
     daemon: Child,
     _bluez: FakeBluez,
@@ -49,7 +50,7 @@ impl Desktop {
         let left = keyboard
             .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![64]))
             .await;
-        keyboard
+        let right = keyboard
             .characteristic(SPLIT_BATTERY_PEER_UUID, Reply::Value(vec![1, 1, 58, 0]))
             .await;
         let charger = keyboard
@@ -64,6 +65,7 @@ impl Desktop {
             system,
             keyboard,
             left,
+            right,
             charger,
             daemon,
             _bluez: bluez,
@@ -166,7 +168,7 @@ async fn an_idle_daemon_leaves_the_keyboard_alone() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the sandbox from scripts/verify.sh"]
 async fn watch_prints_the_current_state_and_then_each_change() {
-    let desktop = Desktop::start().await;
+    let mut desktop = Desktop::start().await;
     let mut watch = command(
         &desktop.programs,
         "splits",
@@ -178,16 +180,33 @@ async fn watch_prints_the_current_state_and_then_each_change() {
     .spawn()
     .unwrap();
     let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
-    let mut next_level = async || {
+    let mut next_state = async || {
         let line = timeout(LIMIT, lines.next_line()).await.expect("no line");
-        let state: Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
-        state["left"]["level"].as_u64().unwrap()
+        serde_json::from_str::<Value>(&line.unwrap().unwrap()).unwrap()
     };
-    assert_eq!(next_level().await, 64);
+    assert_eq!(next_state().await["left"]["level"], 64);
     desktop.left.set_read(Reply::Value(vec![63]));
     let refreshed = desktop.json(&["refresh"]).await;
     assert_eq!(refreshed["left"]["level"], 63);
-    assert_eq!(next_level().await, 63);
+    assert_eq!(next_state().await["left"]["level"], 63);
+    desktop.daemon.kill().await.unwrap();
+    assert_eq!(next_state().await["connected"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the sandbox from scripts/verify.sh"]
+async fn low_battery_alerts_escalate_once_on_the_desktop() {
+    let desktop = Desktop::start().await;
+    let mut notifications = common::desktop::notifications(&desktop.session, false).await;
+    for (level, urgency) in [(20, 1), (10, 2)] {
+        desktop.right.set_read(Reply::Value(vec![1, 1, level, 0]));
+        assert_eq!(desktop.json(&["refresh"]).await["right"]["level"], level);
+        let alert = notifications.next().await;
+        assert_eq!(alert.urgency, urgency);
+        assert!(alert.summary.contains("Right battery low"));
+        desktop.json(&["refresh"]).await;
+        assert!(notifications.calls.try_recv().is_err(), "alerted twice");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -16,7 +16,7 @@ pub struct Alert {
 pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
-    notified: HashSet<Subject>,
+    notified: HashMap<Subject, HashSet<&'static str>>,
     /// Halves that charge, with their last level.
     charging: HashMap<Subject, u8>,
 }
@@ -26,9 +26,16 @@ impl NotificationTracker {
         Self {
             low_threshold,
             reset_margin,
-            notified: HashSet::new(),
+            notified: HashMap::new(),
             charging: HashMap::new(),
         }
+    }
+
+    // Keep the normal alert recorded while a critical one is in flight.
+    // Once critical, suppress both urgencies until the subject recovers.
+    fn record(&mut self, subject: &Subject, urgency: &'static str) -> bool {
+        let sent = self.notified.entry(subject.clone()).or_default();
+        !sent.contains("critical") && sent.insert(urgency)
     }
 
     pub fn evaluate(&mut self, state: &KeyboardState) -> Vec<Alert> {
@@ -62,13 +69,14 @@ impl NotificationTracker {
             }
             if charging || level > self.low_threshold.saturating_add(self.reset_margin) {
                 self.notified.remove(&subject);
-            } else if state.notifications_enabled
-                && level <= self.low_threshold
-                && self.notified.insert(subject.clone())
-            {
+            } else if state.notifications_enabled && level <= self.low_threshold {
+                let urgency = if level <= 10 { "critical" } else { "normal" };
+                if !self.record(&subject, urgency) {
+                    continue;
+                }
                 alerts.push(Alert {
                     subject,
-                    urgency: if level <= 10 { "critical" } else { "normal" },
+                    urgency,
                     summary: format!("{title}: {label} battery low ({level}%)"),
                     body: format!(
                         "Plug in or place the {} half on a charger.",
@@ -80,7 +88,7 @@ impl NotificationTracker {
 
         let subject = (title.to_string(), "charger");
         if state.charger.is_locked {
-            if state.notifications_enabled && self.notified.insert(subject.clone()) {
+            if state.notifications_enabled && self.record(&subject, "critical") {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
                     subject,
@@ -99,7 +107,12 @@ impl NotificationTracker {
 
     /// Raise this alert again on the next poll if it still applies.
     pub fn undelivered(&mut self, alert: &Alert) {
-        self.notified.remove(&alert.subject);
+        if let Some(sent) = self.notified.get_mut(&alert.subject) {
+            sent.remove(alert.urgency);
+            if sent.is_empty() {
+                self.notified.remove(&alert.subject);
+            }
+        }
     }
 }
 
@@ -126,6 +139,83 @@ mod tests {
         };
         state.refresh_derived();
         state
+    }
+
+    fn low_battery() -> KeyboardState {
+        KeyboardState {
+            charger: HatsuChargerState::default(),
+            ..low_and_locked()
+        }
+    }
+
+    #[test]
+    fn low_battery_escalates_once_per_half() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_battery();
+        state.right = state.left.clone();
+        let normal = tracker.evaluate(&state);
+        assert_eq!(normal.len(), 2);
+        assert!(normal.iter().all(|alert| alert.urgency == "normal"));
+        state.left.level = Some(11);
+        assert!(tracker.evaluate(&state).is_empty());
+
+        state.left.level = Some(10);
+        let critical = tracker.evaluate(&state);
+        assert_eq!(critical.len(), 1);
+        assert_eq!(critical[0].urgency, "critical");
+        assert!(critical[0].summary.contains("Left battery low (10%)"));
+        for level in [9, 11, 10] {
+            state.left.level = Some(level);
+            assert!(tracker.evaluate(&state).is_empty());
+        }
+        state.right.level = Some(8);
+        let critical = tracker.evaluate(&state);
+        assert_eq!(critical.len(), 1);
+        assert_eq!(critical[0].urgency, "critical");
+        assert!(critical[0].summary.contains("Right battery low (8%)"));
+        assert!(tracker.evaluate(&state).is_empty());
+    }
+
+    #[test]
+    fn a_first_read_at_ten_percent_alerts_only_as_critical() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_battery();
+        state.left.level = Some(10);
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].urgency, "critical");
+        for level in [10, 9, 15, 10] {
+            state.left.level = Some(level);
+            assert!(tracker.evaluate(&state).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_undelivered_escalation_retries_only_the_critical_alert() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_battery();
+        assert_eq!(tracker.evaluate(&state)[0].urgency, "normal");
+        state.left.level = Some(10);
+        let alerts = tracker.evaluate(&state);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].urgency, "critical");
+        tracker.undelivered(&alerts[0]);
+        state.left.level = Some(11);
+        assert!(tracker.evaluate(&state).is_empty());
+        state.left.level = Some(10);
+        assert_eq!(tracker.evaluate(&state), alerts);
+        assert!(tracker.evaluate(&state).is_empty());
+    }
+
+    #[test]
+    fn a_late_normal_delivery_failure_does_not_rearm_a_critical_alert() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let mut state = low_battery();
+        let normal = tracker.evaluate(&state);
+        state.left.level = Some(10);
+        assert_eq!(tracker.evaluate(&state).len(), 1);
+        tracker.undelivered(&normal[0]);
+        assert!(tracker.evaluate(&state).is_empty());
     }
 
     #[test]

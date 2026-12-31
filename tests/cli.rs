@@ -364,6 +364,44 @@ async fn waybar_watch_includes_changes_during_get_state() {
 }
 
 #[tokio::test]
+async fn watch_reports_daemon_exit_and_replacement() {
+    for args in [&["watch"][..], &["waybar", "--watch"]] {
+        let bus = PrivateBus::start();
+        let daemon = FakeDaemon::Ready.serve(&bus).await;
+        let mut child = cli(&bus, args).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut next = async || {
+            let line = timeout(LIMIT, lines.next_line())
+                .await
+                .expect("missing watch output")
+                .unwrap()
+                .expect("watch exited");
+            json_value(&line)
+        };
+        let initial = next().await;
+        daemon.close().await.unwrap();
+        let offline = next().await;
+        if args == ["watch"] {
+            assert_eq!(initial, json_value(&keyboard()));
+            assert_eq!(offline, json_value(&disconnected()));
+        } else {
+            assert_eq!(initial["percentage"], 67);
+            assert_eq!(offline["class"], json!(["disconnected"]));
+            assert_eq!(offline["text"], "");
+            assert!(offline.get("percentage").is_none());
+        }
+
+        // The replacement only sends a signal in response to GetState.
+        let replacement = FakeDaemon::ChangesDuringGet.serve(&bus).await;
+        assert_eq!(next().await, initial);
+        assert_eq!(next().await, offline);
+        emit(&replacement, &keyboard()).await;
+        assert_eq!(next().await, initial);
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn closing_the_watch_pipe_after_one_line_exits_quietly() {
     let bus = PrivateBus::start();
     let daemon = FakeDaemon::Ready.serve(&bus).await;

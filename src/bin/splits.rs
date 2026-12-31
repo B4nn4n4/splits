@@ -104,22 +104,51 @@ fn emit_line(payload: &str, waybar: bool, show_disconnected: bool) -> io::Result
 async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> {
     let bus = client::session().await.map_err(|e| e.to_string())?;
     let proxy = client::proxy(&bus).await.map_err(|e| e.to_string())?;
-    // Queue changes from the daemon while the initial snapshot is in flight.
-    let stream = proxy
-        .receive_signal("StateChanged")
+    let mut owners = proxy
+        .receive_owner_changed()
         .await
         .map_err(|e| e.to_string())?;
-    let initial = client::get_state(&proxy).await.map_err(|e| e.to_string())?;
-    let changes = stream.filter_map(|msg| std::future::ready(msg.body().deserialize::<String>().ok()));
-    let mut lines = futures_util::stream::iter([initial]).chain(changes);
-    while let Some(payload) = lines.next().await {
-        match emit_line(&payload, waybar, show_disconnected) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
-            Err(err) => return Err(err.to_string()),
+    let emit = |payload: &str| emit_line(payload, waybar, show_disconnected);
+    let follow = async || {
+        // Queue changes from the daemon while the initial snapshot is in flight.
+        let mut changes = proxy
+            .receive_signal("StateChanged")
+            .await
+            .map_err(io::Error::other)?;
+        let initial = client::get_state(&proxy).await.map_err(io::Error::other)?;
+        emit(&initial)?;
+        while let Some(message) = changes.next().await {
+            if let Ok(payload) = message.body().deserialize::<String>() {
+                emit(&payload)?;
+            }
         }
+        Ok(())
+    };
+
+    // Try GetState immediately at startup. On a restart, discard the previous
+    // owner's buffered signals and any pending GetState along with it.
+    let mut online = true;
+    let result = loop {
+        tokio::select! {
+            biased;
+            change = owners.next() => {
+                let Some(owner) = change else { return Ok(()) };
+                online = owner.is_some();
+                if !online {
+                    let offline = serde_json::to_string(&KeyboardState::default())
+                        .map_err(|e| e.to_string())?;
+                    if let Err(err) = emit(&offline) {
+                        break Err(err);
+                    }
+                }
+            }
+            result = follow(), if online => break result,
+        }
+    };
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other.map_err(|e| e.to_string()),
     }
-    Ok(())
 }
 
 #[tokio::main]
