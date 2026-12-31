@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::protocol::KeyboardState;
 
@@ -14,6 +14,8 @@ pub enum Urgency {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     subject: Subject,
+    /// The poll that raised it, which tells it from the same alert raised again.
+    poll: u64,
     pub urgency: Urgency,
     pub summary: String,
     pub body: String,
@@ -23,8 +25,9 @@ pub struct Alert {
 /// of the same subject can be joined in the order things happened.
 #[derive(Default)]
 struct History {
-    /// The alerts raised since the last recovery.
-    sent: HashMap<Urgency, u64>,
+    /// The alerts raised since the last recovery, except undelivered ones. Joined
+    /// histories may both have raised the same urgency.
+    sent: HashSet<(Urgency, u64)>,
     recovered: u64,
     /// The last battery reading, with its level if the half was charging.
     charging: (u64, Option<u8>),
@@ -39,20 +42,20 @@ impl History {
     // Keep the normal alert recorded while a critical one is in flight.
     // Once critical, suppress both urgencies until the subject recovers.
     fn record(&mut self, urgency: Urgency, poll: u64) -> bool {
-        if self.sent.contains_key(&Urgency::Critical) || self.sent.contains_key(&urgency) {
+        if self
+            .sent
+            .iter()
+            .any(|&(sent, _)| sent == Urgency::Critical || sent == urgency)
+        {
             return false;
         }
-        self.sent.insert(urgency, poll);
-        true
+        self.sent.insert((urgency, poll))
     }
 
     fn join(&mut self, other: History) {
-        for (urgency, poll) in other.sent {
-            let sent = self.sent.entry(urgency).or_default();
-            *sent = poll.max(*sent);
-        }
+        self.sent.extend(other.sent);
         self.recovered = self.recovered.max(other.recovered);
-        self.sent.retain(|_, poll| *poll > self.recovered);
+        self.sent.retain(|&(_, poll)| poll > self.recovered);
         self.charging = self.charging.max(other.charging);
     }
 }
@@ -167,6 +170,7 @@ impl NotificationTracker {
                 }
                 alerts.push(Alert {
                     subject,
+                    poll,
                     urgency,
                     summary: format!("{title}: {label} battery low ({level}%)"),
                     body: format!(
@@ -184,6 +188,7 @@ impl NotificationTracker {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
                 alerts.push(Alert {
                     subject,
+                    poll,
                     urgency: Urgency::Critical,
                     summary: format!("{title}: charger locked ({reason})"),
                     body: "Disconnect power and inspect the keyboard charger state.".to_string(),
@@ -197,12 +202,13 @@ impl NotificationTracker {
         alerts
     }
 
-    /// Raise this alert again on the next poll if it still applies.
+    /// Raise this alert again on the next poll if it still applies and no other one
+    /// covers it.
     pub fn undelivered(&mut self, alert: &Alert) {
         let (keyboard, label) = alert.subject;
         let keyboard = self.joined.get(&keyboard).copied().unwrap_or(keyboard);
         if let Some(history) = self.history.get_mut(&(keyboard, label)) {
-            history.sent.remove(&alert.urgency);
+            history.sent.remove(&(alert.urgency, alert.poll));
         }
     }
 }
@@ -230,6 +236,14 @@ mod tests {
         };
         state.refresh_derived();
         state
+    }
+
+    /// What the user sees, which stays the same when an alert is raised again.
+    fn shown(alerts: &[Alert]) -> Vec<(Urgency, &str, &str)> {
+        alerts
+            .iter()
+            .map(|alert| (alert.urgency, alert.summary.as_str(), alert.body.as_str()))
+            .collect()
     }
 
     fn low_battery() -> KeyboardState {
@@ -294,7 +308,7 @@ mod tests {
         state.left.level = Some(11);
         assert!(tracker.evaluate(&state).is_empty());
         state.left.level = Some(10);
-        assert_eq!(tracker.evaluate(&state), alerts);
+        assert_eq!(shown(&tracker.evaluate(&state)), shown(&alerts));
         assert!(tracker.evaluate(&state).is_empty());
     }
 
@@ -326,7 +340,7 @@ mod tests {
         state.notifications_enabled = false;
         assert!(tracker.evaluate(&state).is_empty());
         state.notifications_enabled = true;
-        assert_eq!(tracker.evaluate(&state), first);
+        assert_eq!(shown(&tracker.evaluate(&state)), shown(&first));
         assert!(tracker.evaluate(&state).is_empty());
     }
 
@@ -468,13 +482,13 @@ mod tests {
         }
         // The answer to the first alerts may arrive after the address is known.
         tracker.undelivered(&alerts[0]);
-        assert_eq!(tracker.evaluate(&ble), alerts[..1]);
+        assert_eq!(shown(&tracker.evaluate(&ble)), shown(&alerts[..1]));
 
         // Recovery over Bluetooth also counts for the next alert over USB.
         let mut charged = ble.clone();
         charged.left.level = Some(90);
         assert!(tracker.evaluate(&charged).is_empty());
-        assert_eq!(tracker.evaluate(&usb), alerts[..1]);
+        assert_eq!(shown(&tracker.evaluate(&usb)), shown(&alerts[..1]));
         assert!(tracker.evaluate(&ble).is_empty());
     }
 
@@ -510,6 +524,35 @@ mod tests {
         for state in [hatsu_battery(None, 17), unnamed(ADDRESS, 17), both] {
             assert!(tracker.evaluate(&state).is_empty());
         }
+    }
+
+    #[test]
+    fn a_late_usb_delivery_failure_keeps_the_delivered_bluetooth_warning() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let delivered = tracker.evaluate(&unnamed(ADDRESS, 17));
+        assert_eq!(delivered.len(), 1);
+        let usb = tracker.evaluate(&hatsu_battery(None, 17));
+        assert_eq!(usb.len(), 1);
+        let both = hatsu_battery(ADDRESS, 17);
+        assert!(tracker.evaluate(&both).is_empty());
+        tracker.undelivered(&usb[0]);
+        assert!(tracker.evaluate(&both).is_empty());
+
+        // Once no warning is left that arrived, the next poll raises it again.
+        tracker.undelivered(&delivered[0]);
+        assert_eq!(tracker.evaluate(&both).len(), 1);
+    }
+
+    #[test]
+    fn a_late_delivery_failure_from_before_a_recovery_keeps_the_new_warning() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let low = hatsu_battery(ADDRESS, 17);
+        let old = tracker.evaluate(&low);
+        assert_eq!(old.len(), 1);
+        assert!(tracker.evaluate(&hatsu_battery(ADDRESS, 80)).is_empty());
+        assert_eq!(tracker.evaluate(&low).len(), 1);
+        tracker.undelivered(&old[0]);
+        assert!(tracker.evaluate(&low).is_empty());
     }
 
     #[test]
