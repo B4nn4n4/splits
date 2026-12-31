@@ -28,10 +28,13 @@ command line for default and custom options.
 nix develop --no-write-lock-file -c scripts/check-popover.sh [screenshot.png]
 ```
 
-This opens the popover in a headless Sway with its own runtime directory, then
-activates it a second time and expects a clean exit. Give it a path to save a
-screenshot. The popover tests in `tests/popover.rs` need no display and run with
-the others.
+This opens the popover in an isolated Sway session with a virtual keyboard and
+pointer from Xvfb. It activates the popover a second time and expects a clean
+exit. Give it a path to save a screenshot. The script also holds each charger
+control while the daemon switches between two fake keyboards. Releasing must
+cause no writes, and a new click must reach the replacement exactly once.
+The other popover tests in `tests/popover.rs` need no display and run with
+the rest of the suite.
 
 ## The packaged programs with a fake keyboard
 

@@ -161,6 +161,11 @@ struct HalfRowWidgets {
     status: Label,
 }
 
+struct ChargerControls {
+    limit: Switch,
+    stop: Button,
+}
+
 struct UiWidgets {
     icon_img: Image,
     title: Label,
@@ -168,14 +173,15 @@ struct UiWidgets {
     left: HalfRowWidgets,
     right: HalfRowWidgets,
     charger_box: GtkBox,
-    limit_switch: Switch,
+    limit_row: GtkBox,
     limit_sub: Label,
-    stop_btn: Button,
+    charger_controls: Option<ChargerControls>,
     notif_switch: Switch,
     notif_sub: Label,
     warning: Label,
-    syncing_switches: Rc<RefCell<bool>>,
+    syncing_switches: Rc<Cell<bool>>,
     target: Rc<RefCell<Target>>,
+    actions: mpsc::UnboundedSender<(Target, Action)>,
 }
 
 fn make_half_row(name: &str) -> (GtkBox, HalfRowWidgets) {
@@ -234,8 +240,41 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
     img.set_paintable(Some(&tex));
 }
 
-fn apply_state(w: &UiWidgets, update: &Update) {
-    *w.target.borrow_mut() = update.target();
+fn make_charger_controls(
+    target: Target,
+    actions: mpsc::UnboundedSender<(Target, Action)>,
+    syncing: Rc<Cell<bool>>,
+) -> ChargerControls {
+    // GTK can finish a click, drag or switch animation after a refresh.
+    // Each control sends only to the keyboard it was created for.
+    let send = move |action| {
+        let _ = actions.send((target.clone(), action));
+    };
+    let limit = Switch::new();
+    limit.set_valign(Align::Center);
+    let send_limit = send.clone();
+    limit.connect_state_set(move |_, active| {
+        if !syncing.get() {
+            send_limit(Action::SetLimit(active));
+        }
+        glib::Propagation::Proceed
+    });
+    let stop = Button::with_label("Stop Charging");
+    stop.add_css_class("splits-danger");
+    stop.connect_clicked(move |_| send(Action::StopCharging));
+    ChargerControls { limit, stop }
+}
+
+fn apply_state(w: &mut UiWidgets, update: &Update) {
+    let target = update.target();
+    w.syncing_switches.set(true);
+    if *w.target.borrow() != target {
+        if let Some(controls) = w.charger_controls.take() {
+            w.limit_row.remove(&controls.limit);
+            w.charger_box.remove(&controls.stop);
+        }
+        *w.target.borrow_mut() = target.clone();
+    }
     let st = update.state.as_ref();
     w.warning
         .set_text(update.warning.as_deref().unwrap_or_default());
@@ -248,15 +287,21 @@ fn apply_state(w: &UiWidgets, update: &Update) {
     apply_half(&w.right, &view.right);
 
     w.charger_box.set_visible(view.charger.is_some());
-    *w.syncing_switches.borrow_mut() = true;
     if let Some(charger) = view.charger {
-        w.limit_switch.set_active(charger.limit_active);
+        let controls = w.charger_controls.get_or_insert_with(|| {
+            let controls =
+                make_charger_controls(target, w.actions.clone(), w.syncing_switches.clone());
+            w.limit_row.append(&controls.limit);
+            w.charger_box.append(&controls.stop);
+            controls
+        });
+        controls.limit.set_active(charger.limit_active);
         w.limit_sub.set_text(charger.limit_subtitle);
-        w.stop_btn.set_visible(charger.can_stop);
+        controls.stop.set_visible(charger.can_stop);
     }
     w.notif_switch.set_sensitive(view.notifications_sensitive);
     w.notif_switch.set_active(view.notifications);
-    *w.syncing_switches.borrow_mut() = false;
+    w.syncing_switches.set(false);
     w.notif_sub.set_text(&view.notification_subtitle);
 }
 
@@ -396,16 +441,9 @@ fn main() {
         limit_col.append(&limit_title);
         limit_col.append(&limit_sub);
 
-        let limit_switch = Switch::new();
-        limit_switch.set_valign(Align::Center);
         limit_row.append(&limit_col);
-        limit_row.append(&limit_switch);
         charger_box.append(&limit_row);
 
-        let stop_btn = Button::with_label("Stop Charging");
-        stop_btn.add_css_class("splits-danger");
-        stop_btn.set_visible(false);
-        charger_box.append(&stop_btn);
         charger_box.set_visible(false);
         card.append(&charger_box);
 
@@ -469,34 +507,15 @@ fn main() {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         spawn_dbus_worker(state_tx, action_rx);
         let target = Rc::new(RefCell::new(Target::default()));
-        let shown = target.clone();
-        let send = move |action| {
-            let _ = action_tx.send((shown.borrow().clone(), action));
-        };
-
-        let syncing_switches = Rc::new(RefCell::new(false));
+        let syncing_switches = Rc::new(Cell::new(false));
         {
-            let send = send.clone();
-            let syncing = syncing_switches.clone();
-            limit_switch.connect_state_set(move |_, active| {
-                if !*syncing.borrow() {
-                    send(Action::SetLimit(active));
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        {
-            let send = send.clone();
-            stop_btn.connect_clicked(move |_| {
-                send(Action::StopCharging);
-            });
-        }
-        {
-            let send = send.clone();
+            let shown = target.clone();
+            let actions = action_tx.clone();
             let syncing = syncing_switches.clone();
             notif_switch.connect_state_set(move |_, active| {
-                if !*syncing.borrow() {
-                    send(Action::SetNotifications(active));
+                if !syncing.get() {
+                    let _ =
+                        actions.send((shown.borrow().clone(), Action::SetNotifications(active)));
                 }
                 glib::Propagation::Proceed
             });
@@ -525,34 +544,34 @@ fn main() {
             }
         });
 
-        let widgets = Rc::new(UiWidgets {
+        let mut widgets = UiWidgets {
             icon_img,
             title,
             subtitle,
             left: left_w,
             right: right_w,
             charger_box,
-            limit_switch,
+            limit_row,
             limit_sub,
-            stop_btn,
+            charger_controls: None,
             notif_switch,
             notif_sub,
             warning,
             syncing_switches,
             target,
-        });
+            actions: action_tx,
+        };
 
-        let widgets_poll = widgets.clone();
         let win_weak = win.downgrade();
         glib::timeout_add_local(Duration::from_millis(50), move || {
             if win_weak.upgrade().is_none() {
                 return glib::ControlFlow::Break;
             }
             while let Ok(st) = state_rx.try_recv() {
-                apply_state(&widgets_poll, &st);
+                apply_state(&mut widgets, &st);
             }
             if state_rx.is_closed() {
-                apply_state(&widgets_poll, &Update::default());
+                apply_state(&mut widgets, &Update::default());
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue

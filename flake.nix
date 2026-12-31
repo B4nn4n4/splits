@@ -41,7 +41,7 @@
             pkgs.bubblewrap
             pkgs.grim
             pkgs.sway
-            pkgs.wtype
+            pkgs.xvfb
           ];
           buildInputs = [
             pkgs.gtk4

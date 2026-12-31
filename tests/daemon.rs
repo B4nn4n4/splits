@@ -453,11 +453,16 @@ async fn wait_for_hatsu(api: &Proxy<'_>) {
 async fn two_keyboards(
     f: &Fixture,
 ) -> (Proxy<'static>, FakeDevice, Arc<Attribute>, Arc<Attribute>) {
-    let first = f.bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:01").await;
-    let original = first
-        .characteristic(HATSU_CONTROL_UUID, control_value(5, 1, 0x04))
-        .await;
-    let other = f.hatsu().await;
+    let hatsu = async |address: &str, level| {
+        let device = f.bluez.device("Hatsu Left", address).await;
+        device.battery(level).await;
+        let control = device
+            .characteristic(HATSU_CONTROL_UUID, control_value(5, 1, 0x04))
+            .await;
+        (device, control)
+    };
+    let (first, original) = hatsu("AA:BB:CC:DD:EE:01", 65).await;
+    let (_, other) = hatsu("AA:BB:CC:DD:EE:02", 32).await;
     let api = f.start().await;
     wait_for_hatsu(&api).await;
     assert_eq!(
@@ -539,6 +544,100 @@ async fn stale_popover_clicks_after_refresh_never_write_to_the_replacement() {
     }
     assert_eq!(warnings.len(), 2);
     assert!(warnings.iter().all(|w| w.contains("Keyboard changed")));
+}
+
+async fn held_charger_click(position: &str, expected: &[u8], readback: Reply) {
+    use tokio::process::Command;
+
+    let display = std::env::var("SPLITS_TEST_DISPLAY").expect("use scripts/check-popover.sh");
+    let socket = std::env::var("SPLITS_TEST_SWAYSOCK").expect("use scripts/check-popover.sh");
+    let cursor = async |command: &str| {
+        let status = Command::new("swaymsg")
+            .args(["-s", &socket, "-q"])
+            .arg(format!("seat seat0 cursor {command}"))
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "cursor {command}");
+    };
+    let capture = async |region: &str| {
+        let frame = Command::new("grim")
+            .env("WAYLAND_DISPLAY", &display)
+            .args(["-g", region, "-t", "ppm", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(frame.status.success());
+        frame.stdout
+    };
+    let f = Fixture::new().await;
+    let (api, first, original, other) = two_keyboards(&f).await;
+    let reads = original.reads();
+    let mut ui = Command::new(env!("CARGO_BIN_EXE_splits-ui"))
+        .env("WAYLAND_DISPLAY", &display)
+        .env("DBUS_SESSION_BUS_ADDRESS", f.session.address())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    eventually("popover refresh", LIMIT, async || original.reads() > reads).await;
+    sleep(Duration::from_millis(300)).await;
+    // The daemon can already show B before GTK processes the update. Watch
+    // the battery row (65% on A, 32% on B), away from the pointer.
+    let battery = "905,90 345x40";
+    let before = capture(battery).await;
+    cursor(position).await;
+    cursor("press button1").await;
+    first.set_connected(false).await;
+    eventually("daemon selected B", LIMIT, async || {
+        get_state(&api).await.ble_address.as_deref() == Some("AA:BB:CC:DD:EE:02")
+    })
+    .await;
+    eventually("GTK displayed B", LIMIT, async || {
+        capture(battery).await != before
+    })
+    .await;
+    cursor("release button1").await;
+    // The switch emits state-set at the end of its slide animation.
+    sleep(Duration::from_millis(400)).await;
+    assert!(original.writes().is_empty());
+    assert!(
+        other.writes().is_empty(),
+        "stale writes: {:?}",
+        other.writes()
+    );
+
+    // Prove the pointer hit the control. A fresh press on B must survive
+    // a refresh of the same keyboard, here a change to the alerts switch.
+    let alerts = "1190,260 65x40";
+    let before = capture(alerts).await;
+    cursor("press button1").await;
+    api.call::<_, _, bool>("SetNotifications", &(false,))
+        .await
+        .unwrap();
+    eventually("GTK updated alerts", LIMIT, async || {
+        capture(alerts).await != before
+    })
+    .await;
+    other.set_read(readback);
+    cursor("release button1").await;
+    eventually("readback after a fresh click on B", LIMIT, async || {
+        get_state(&api).await.charger.seconds == Some(2)
+    })
+    .await;
+    assert_eq!(other.writes(), [expected]);
+    ui.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/check-popover.sh in a private headless compositor"]
+async fn gtk_held_stop_does_not_follow_the_keyboard() {
+    held_charger_click("set 1072 219", b"stop", control_value(6, 2, 0x04)).await;
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/check-popover.sh in a private headless compositor"]
+async fn gtk_held_limit_does_not_follow_the_keyboard() {
+    held_charger_click("set 1227 175", b"limit:\x01", control_value(5, 2, 0x03)).await;
 }
 
 async fn charger_items(menu: &Proxy<'_>) -> (i32, i32) {
