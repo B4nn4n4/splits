@@ -4,8 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
@@ -21,12 +20,10 @@ use crate::tray::{
     MENU_ID_ROOT, MENU_ID_STOP_CHARGING, MENU_PATH, SNI_PATH, SNW_BUS, StatusNotifierItem,
     TrayCommand, register_tray_item,
 };
-use crate::usb::{UsbRoots, scan_usb_keyboards_in};
+use crate::usb::{UsbRoots, UsbScanner};
 use crate::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(1);
-/// The kernel gives up on a USB request after five seconds.
-const USB_TIMEOUT: Duration = Duration::from_secs(6);
 const NOTIFY_BUS: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
@@ -53,7 +50,7 @@ struct DaemonCore {
     state: Arc<RwLock<KeyboardState>>,
     last_state: Mutex<Option<KeyboardState>>,
     /// Held during a poll. Keeps a USB scan that outlived its poll.
-    poll_lock: Mutex<Option<oneshot::Receiver<Vec<KeyboardState>>>>,
+    poll_lock: Mutex<UsbScanner>,
     polls: AtomicU64,
     notifier: std::sync::Mutex<NotificationTracker>,
     ble: Option<BluezBackend>,
@@ -175,35 +172,9 @@ impl DaemonCore {
         !matches!(sent, Ok(Err(e)) if !client::timed_out(&e))
     }
 
-    /// Scan USB without letting a stuck device hold up Bluetooth.
-    async fn scan_usb(
-        &self,
-        running: &mut Option<oneshot::Receiver<Vec<KeyboardState>>>,
-    ) -> Vec<KeyboardState> {
-        // An expired scan is out of date whenever it ends. Only make sure it is over.
-        if let Some(expired) = running
-            && expired.try_recv() == Err(TryRecvError::Empty)
-        {
-            return Vec::new();
-        }
-        let (done, scan) = oneshot::channel();
-        let filter = self.name_filter.clone();
-        let roots = self.usb_roots.clone();
-        // The runtime would wait for a blocking task when the daemon exits.
-        std::thread::spawn(move || {
-            let found = scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, &filter);
-            let _ = done.send(found);
-        });
-        let found = timeout(USB_TIMEOUT, running.insert(scan)).await;
-        if found.is_ok() {
-            *running = None;
-        }
-        found.ok().and_then(Result::ok).unwrap_or_default()
-    }
-
     async fn read_keyboards(&self) -> Vec<Alert> {
         let polls = self.polls.load(Ordering::SeqCst);
-        let mut usb_scan = self.poll_lock.lock().await;
+        let mut usb = self.poll_lock.lock().await;
         if self.polls.load(Ordering::SeqCst) != polls {
             // Another caller's poll started after this request, so its result is fresh.
             return Vec::new();
@@ -215,7 +186,8 @@ impl DaemonCore {
                 None => None,
             }
         };
-        let (ble_state, usb_list) = tokio::join!(ble, self.scan_usb(&mut usb_scan));
+        let usb = usb.scan(&self.usb_roots, &self.name_filter);
+        let (ble_state, usb_list) = tokio::join!(ble, usb);
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -508,7 +480,7 @@ pub async fn run(
         show_disconnected,
         state: state.clone(),
         last_state: Mutex::new(None),
-        poll_lock: Mutex::new(None),
+        poll_lock: Mutex::new(UsbScanner::default()),
         polls: AtomicU64::new(0),
         notifier: std::sync::Mutex::new(NotificationTracker::new(config.low_threshold, 5)),
         ble,

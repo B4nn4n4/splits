@@ -4,14 +4,18 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use common::bluez::{FakeBluez, Reply};
-use common::usb::{UsbFixture, supply};
+use common::usb::{UsbFixture, stall, supply};
 use common::{PrivateBus, TempDir, eventually};
 use serde_json::{Value, json};
 use splits::cli::Snapshot;
-use splits::protocol::{HATSU_CONTROL_UUID, HalfBattery, KeyboardState};
+use splits::protocol::{
+    BAS_LEVEL_UUID, HATSU_CONTROL_UUID, HalfBattery, KeyboardState, ZMK_STUDIO_SERVICE_UUID,
+};
+use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use zbus::Connection;
 
@@ -283,6 +287,64 @@ async fn without_a_daemon_usb_levels_come_from_the_keyboard_on_bluetooth() {
     let state = json_value(&state);
     assert_eq!(state["transport"], "usb+ble");
     assert_eq!(state["left"]["level"], 27);
+}
+
+/// Run a direct query on a runtime of its own, as `splits` does. It answers after
+/// that runtime is gone, so anything that would keep the process alive counts too.
+/// A query that blocks its thread fails the caller's timeout instead of hanging it.
+fn direct_query(
+    format: Snapshot,
+    system: &PrivateBus,
+    roots: &UsbRoots,
+) -> oneshot::Receiver<String> {
+    let address = system.address().to_string();
+    let roots = roots.clone();
+    let (done, answer) = oneshot::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let system = async {
+            zbus::connection::Builder::address(address.as_str())?
+                .build()
+                .await
+        };
+        let line = runtime.block_on(format.read(None, system, &roots, ""));
+        drop(runtime);
+        let _ = done.send(line.unwrap());
+    });
+    answer
+}
+
+#[tokio::test]
+async fn without_a_daemon_stalled_usb_does_not_hold_up_status_or_waybar() {
+    let bus = PrivateBus::start();
+    let bluez = FakeBluez::start(&bus).await;
+    let keyboard = bluez.device("Corneish Zen", "AA:BB:CC:DD:EE:01").await;
+    keyboard.service(ZMK_STUDIO_SERVICE_UUID).await;
+    let level = keyboard
+        .characteristic(BAS_LEVEL_UUID, Reply::Value(vec![41]))
+        .await;
+    // Together with the six second USB limit this only fits LIMIT side by side.
+    level.set_read_delay(Duration::from_secs(4));
+    let usb = UsbFixture::new();
+    let half = usb.interface(&usb.keyboard(1, "Corneish Zen"), 1, 0);
+    stall(&supply(&half, "left", "", "Charging").join("capacity"));
+
+    let waybar = Snapshot::Waybar {
+        show_disconnected: false,
+    };
+    let (status, waybar) = tokio::join!(
+        timeout(
+            LIMIT,
+            direct_query(Snapshot::Status { pretty: false }, &bus, &usb.roots)
+        ),
+        timeout(LIMIT, direct_query(waybar, &bus, &usb.roots)),
+    );
+    let status = json_value(&status.expect("status is waiting for USB").unwrap());
+    assert_eq!(status["transport"], "ble");
+    assert_eq!(status["left"]["level"], 41);
+    let waybar = json_value(&waybar.expect("waybar is waiting for USB").unwrap());
+    assert_eq!(waybar["class"], json!(["connected", "ble"]));
+    assert_eq!(waybar["percentage"], 41);
 }
 
 #[tokio::test]
