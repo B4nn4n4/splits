@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::protocol::KeyboardState;
 
-/// A keyboard's title and its "Left", "Right" or "charger".
-type Subject = (String, &'static str);
+/// A keyboard from `identify` and its "Left", "Right" or "charger".
+type Subject = (usize, &'static str);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Urgency {
@@ -22,6 +22,10 @@ pub struct Alert {
 pub struct NotificationTracker {
     low_threshold: u8,
     reset_margin: u8,
+    /// The Bluetooth address of each keyboard, once it is known.
+    addresses: Vec<Option<String>>,
+    /// The keyboard last seen with each title.
+    last_seen: HashMap<String, usize>,
     notified: HashMap<Subject, HashSet<Urgency>>,
     /// Halves that charge, with their last level.
     charging: HashMap<Subject, u8>,
@@ -32,15 +36,42 @@ impl NotificationTracker {
         Self {
             low_threshold,
             reset_margin,
+            addresses: Vec::new(),
+            last_seen: HashMap::new(),
             notified: HashMap::new(),
             charging: HashMap::new(),
         }
     }
 
+    /// Which keyboard this is. Only Bluetooth can tell two of the same model apart:
+    /// ZMK keyboards may have no USB serial number, and the port changes with the
+    /// cable. Without an address this continues with the one last seen by that title.
+    fn identify(&mut self, title: &str, address: Option<&str>) -> usize {
+        let last = self.last_seen.get(title).copied();
+        let known = match address {
+            Some(_) => self
+                .addresses
+                .iter()
+                .position(|known| known.as_deref() == address)
+                // Its first time on Bluetooth. Keep what it did on USB.
+                .or(last.filter(|&id| self.addresses[id].is_none())),
+            None => last,
+        };
+        let id = known.unwrap_or_else(|| {
+            self.addresses.push(None);
+            self.addresses.len() - 1
+        });
+        if let Some(address) = address {
+            self.addresses[id] = Some(address.to_string());
+        }
+        self.last_seen.insert(title.to_string(), id);
+        id
+    }
+
     // Keep the normal alert recorded while a critical one is in flight.
     // Once critical, suppress both urgencies until the subject recovers.
     fn record(&mut self, subject: &Subject, urgency: Urgency) -> bool {
-        let sent = self.notified.entry(subject.clone()).or_default();
+        let sent = self.notified.entry(*subject).or_default();
         !sent.contains(&Urgency::Critical) && sent.insert(urgency)
     }
 
@@ -55,6 +86,7 @@ impl NotificationTracker {
             .as_deref()
             .or(state.name.as_deref())
             .unwrap_or("ZMK Keyboard");
+        let keyboard = self.identify(title, state.ble_address.as_deref());
 
         for (label, half) in [("Left", &state.left), ("Right", &state.right)] {
             if !half.available {
@@ -63,13 +95,13 @@ impl NotificationTracker {
             let Some(level) = half.level else {
                 continue;
             };
-            let subject = (title.to_string(), label);
+            let subject = (keyboard, label);
             // A missed read says nothing about charging, but a falling level does.
             let charging = half
                 .charging
                 .unwrap_or_else(|| self.charging.get(&subject).is_some_and(|&l| level >= l));
             if charging {
-                self.charging.insert(subject.clone(), level);
+                self.charging.insert(subject, level);
             } else {
                 self.charging.remove(&subject);
             }
@@ -96,7 +128,7 @@ impl NotificationTracker {
             }
         }
 
-        let subject = (title.to_string(), "charger");
+        let subject = (keyboard, "charger");
         if state.charger.is_locked {
             if state.notifications_enabled && self.record(&subject, Urgency::Critical) {
                 let reason = state.charger.reason.as_deref().unwrap_or("unknown");
@@ -311,16 +343,106 @@ mod tests {
         }
     }
 
+    fn hatsu(address: Option<&str>) -> KeyboardState {
+        KeyboardState {
+            model: Some("Hatsu".into()),
+            ble_address: address.map(Into::into),
+            ..low_and_locked()
+        }
+    }
+
     #[test]
     fn each_keyboard_gets_its_own_alerts() {
         let mut tracker = NotificationTracker::new(20, 5);
         let mut zen = low_and_locked();
         zen.model = Some("Corneish Zen".into());
-        let mut hatsu = low_and_locked();
-        hatsu.model = Some("Hatsu".into());
-        assert_eq!(tracker.evaluate(&zen).len(), 2);
-        assert_eq!(tracker.evaluate(&hatsu).len(), 2);
-        assert!(tracker.evaluate(&zen).is_empty());
+        let first = hatsu(Some("AA:BB:CC:DD:EE:01"));
+        let second = hatsu(Some("AA:BB:CC:DD:EE:02"));
+        for (state, title) in [
+            (&zen, "Corneish Zen"),
+            (&first, "Hatsu"),
+            (&second, "Hatsu"),
+        ] {
+            let alerts = tracker.evaluate(state);
+            assert_eq!(alerts.len(), 2);
+            assert_eq!(
+                alerts[0].summary,
+                format!("{title}: Left battery low (20%)")
+            );
+            assert_eq!(
+                alerts[1].summary,
+                format!("{title}: charger locked (unknown)")
+            );
+        }
+        for state in [&zen, &first, &second] {
+            assert!(tracker.evaluate(state).is_empty());
+        }
+    }
+
+    #[test]
+    fn identical_models_recover_and_charge_independently() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let first = hatsu(Some("AA:BB:CC:DD:EE:01"));
+        let second = hatsu(Some("AA:BB:CC:DD:EE:02"));
+        assert_eq!(tracker.evaluate(&first).len(), 2);
+        assert_eq!(tracker.evaluate(&second).len(), 2);
+
+        let mut recovered = first.clone();
+        recovered.left.level = Some(90);
+        recovered.charger.mode = Some("armed".into());
+        recovered.refresh_derived();
+        assert!(tracker.evaluate(&recovered).is_empty());
+        assert!(tracker.evaluate(&second).is_empty());
+        assert_eq!(tracker.evaluate(&first).len(), 2);
+        assert!(tracker.evaluate(&second).is_empty());
+
+        // A missed charging status must not be filled in from the other keyboard.
+        let mut charging = first;
+        charging.left.charging = Some(true);
+        charging.left.level = Some(5);
+        assert!(tracker.evaluate(&charging).is_empty());
+        let mut missed = second;
+        missed.left.charging = None;
+        missed.left.level = Some(9);
+        assert_eq!(tracker.evaluate(&missed).len(), 1);
+    }
+
+    #[test]
+    fn a_keyboard_keeps_its_history_when_bluetooth_comes_and_goes() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let usb = hatsu(None);
+        let ble = hatsu(Some("AA:BB:CC:DD:EE:01"));
+        let alerts = tracker.evaluate(&usb);
+        assert_eq!(alerts.len(), 2);
+        for state in [&ble, &usb, &ble] {
+            assert!(tracker.evaluate(state).is_empty());
+        }
+        // The answer to the first alerts may arrive after the address is known.
+        tracker.undelivered(&alerts[0]);
+        assert_eq!(tracker.evaluate(&ble), alerts[..1]);
+
+        // Recovery over Bluetooth also counts for the next alert over USB.
+        let mut charged = ble.clone();
+        charged.left.level = Some(90);
+        assert!(tracker.evaluate(&charged).is_empty());
+        assert_eq!(tracker.evaluate(&usb), alerts[..1]);
+        assert!(tracker.evaluate(&ble).is_empty());
+    }
+
+    #[test]
+    fn usb_continues_the_history_of_the_identical_model_seen_last() {
+        let mut tracker = NotificationTracker::new(20, 5);
+        let first = hatsu(Some("AA:BB:CC:DD:EE:01"));
+        let second = hatsu(Some("AA:BB:CC:DD:EE:02"));
+        assert_eq!(tracker.evaluate(&first).len(), 2);
+        assert_eq!(tracker.evaluate(&second).len(), 2);
+        assert!(tracker.evaluate(&first).is_empty());
+
+        let mut charged = hatsu(None);
+        charged.left.level = Some(90);
+        assert!(tracker.evaluate(&charged).is_empty());
+        assert!(tracker.evaluate(&second).is_empty());
+        assert_eq!(tracker.evaluate(&first).len(), 1);
     }
 
     #[test]
