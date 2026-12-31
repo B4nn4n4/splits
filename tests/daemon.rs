@@ -10,15 +10,14 @@ use common::{PrivateBus, TempDir, desktop, eventually};
 use futures_util::StreamExt;
 use splits::daemon::{self, DaemonConfig};
 use splits::icon::IconPalette;
+use splits::popover::{Action, run_worker};
 use splits::protocol::{
     BAS_LEVEL_UUID, CPF_DESCRIPTOR_UUID, HATSU_CONTROL_UUID, KeyboardState, ZMK_STUDIO_SERVICE_UUID,
 };
-use splits::tray::{
-    MENU_ID_LIMIT_TOGGLE, MENU_ID_NOTIFICATIONS, MENU_ID_REFRESH, MENU_ID_STOP_CHARGING, MENU_PATH,
-    SNI_PATH,
-};
+use splits::tray::{MENU_ID_NOTIFICATIONS, MENU_ID_REFRESH, MENU_PATH, SNI_PATH};
 use splits::usb::UsbRoots;
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
@@ -451,6 +450,316 @@ async fn wait_for_hatsu(api: &Proxy<'_>) {
     .await;
 }
 
+async fn two_keyboards(
+    f: &Fixture,
+) -> (Proxy<'static>, FakeDevice, Arc<Attribute>, Arc<Attribute>) {
+    let hatsu = async |address: &str, level| {
+        let device = f.bluez.device("Hatsu Left", address).await;
+        device.battery(level).await;
+        let control = device
+            .characteristic(HATSU_CONTROL_UUID, control_value(5, 1, 0x04))
+            .await;
+        (device, control)
+    };
+    let (first, original) = hatsu("AA:BB:CC:DD:EE:01", 65).await;
+    let (_, other) = hatsu("AA:BB:CC:DD:EE:02", 32).await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    assert_eq!(
+        get_state(&api).await.ble_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:01")
+    );
+    (api, first, original, other)
+}
+
+#[tokio::test]
+async fn charge_commands_never_follow_a_disconnect_to_another_keyboard() {
+    for method in ["StopCharging", "SetChargeLimit"] {
+        let f = Fixture::new().await;
+        let (api, first, original, other) = two_keyboards(&f).await;
+
+        // Act before the daemon processes the disconnect signal.
+        first.set_connected(false).await;
+        let result = if method == "SetChargeLimit" {
+            api.call::<_, _, String>(method, &("on",)).await
+        } else {
+            api.call::<_, _, String>(method, &()).await
+        };
+        assert!(
+            original.writes().is_empty(),
+            "{method} reached a stale handle"
+        );
+        assert!(
+            other.writes().is_empty(),
+            "{method} reached the other keyboard"
+        );
+        assert!(
+            matches!(result, Err(zbus::Error::MethodError(..))),
+            "{result:?}"
+        );
+        assert_eq!(
+            get_state(&api).await.ble_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:02")
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_popover_clicks_after_refresh_never_write_to_the_replacement() {
+    let f = Fixture::new().await;
+    let (api, first, original, other) = two_keyboards(&f).await;
+    let (updates, mut states) = mpsc::unbounded_channel();
+    let (actions, clicks) = mpsc::unbounded_channel();
+    let bus = f.session.connect().await;
+    let worker = tokio::spawn(async move { run_worker(&bus, updates, clicks).await });
+    let shown = timeout(LIMIT, states.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        shown.state.as_ref().unwrap().ble_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:01")
+    );
+
+    // Leave the new update in GTK's queue until after clicking the old controls.
+    first.set_connected(false).await;
+    assert_eq!(
+        refresh(&api).await.ble_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:02")
+    );
+    for action in [Action::SetLimit(true), Action::StopCharging] {
+        actions.send((shown.target(), action)).unwrap();
+    }
+    // The worker handles clicks serially. Wait for both replies.
+    drop(actions);
+    timeout(LIMIT, worker).await.unwrap().unwrap().unwrap();
+    assert!(original.writes().is_empty());
+    assert!(
+        other.writes().is_empty(),
+        "stale writes: {:?}",
+        other.writes()
+    );
+    let mut warnings = Vec::new();
+    while let Ok(update) = states.try_recv() {
+        if let Some(warning) = update.warning {
+            warnings.push(warning);
+        }
+    }
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings.iter().all(|w| w.contains("Keyboard changed")));
+}
+
+enum ChargerPress {
+    Stop,
+    Limit,
+    Space,
+    RepeatedSpace,
+}
+
+async fn held_charger_click(gesture: ChargerPress) {
+    use tokio::process::Command;
+
+    let display = std::env::var("SPLITS_TEST_DISPLAY").expect("use scripts/check-popover.sh");
+    let xdisplay = std::env::var("SPLITS_TEST_XDISPLAY").expect("use scripts/check-popover.sh");
+    let input = async |args: &[&str]| {
+        let status = Command::new("xdotool")
+            .env("DISPLAY", &xdisplay)
+            .args(args)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "xdotool {args:?}");
+    };
+    let capture = async |region: &str| {
+        let frame = Command::new("grim")
+            .env("WAYLAND_DISPLAY", &display)
+            .args(["-g", region, "-t", "ppm", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(frame.status.success());
+        frame.stdout
+    };
+    let f = Fixture::new().await;
+    let (api, first, original, other) = two_keyboards(&f).await;
+    let reads = original.reads();
+    let mut ui = Command::new(env!("CARGO_BIN_EXE_splits-ui"))
+        .env("WAYLAND_DISPLAY", &display)
+        .env("DBUS_SESSION_BUS_ADDRESS", f.session.address())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    eventually("popover refresh", LIMIT, async || original.reads() > reads).await;
+    sleep(Duration::from_millis(300)).await;
+    let (press, release): (&[&str], &[&str]) = match gesture {
+        ChargerPress::Stop => (
+            &["mousemove", "1072", "219", "mousedown", "1"],
+            &["mouseup", "1"],
+        ),
+        ChargerPress::Limit => (
+            &["mousemove", "1227", "175", "mousedown", "1"],
+            &["mouseup", "1"],
+        ),
+        ChargerPress::Space | ChargerPress::RepeatedSpace => {
+            // Start on the limit switch, where GTK also puts focus after
+            // replacing the controls. Tab moves to Stop Charging.
+            input(&["key", "Tab"]).await;
+            (&["key", "Tab", "keydown", "space"], &["keyup", "space"])
+        }
+    };
+    // The daemon can already show B before GTK processes the update. Watch
+    // the battery row (65% on A, 32% on B), away from the pointer.
+    let battery = "905,90 345x40";
+    let before = capture(battery).await;
+    input(press).await;
+    sleep(Duration::from_millis(50)).await;
+    first.set_connected(false).await;
+    // Refresh immediately, before GTK's keyboard activation timeout.
+    assert_eq!(
+        refresh(&api).await.ble_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:02")
+    );
+    eventually("GTK displayed B", LIMIT, async || {
+        capture(battery).await != before
+    })
+    .await;
+    if matches!(gesture, ChargerPress::RepeatedSpace) {
+        // Hold beyond Sway's 600 ms repeat delay, after GTK moves focus.
+        sleep(Duration::from_millis(950)).await;
+    }
+    input(release).await;
+    // Allow the switch animation and the daemon's debounced poll to finish.
+    sleep(Duration::from_millis(600)).await;
+    assert!(original.writes().is_empty());
+    assert!(
+        other.writes().is_empty(),
+        "stale writes: {:?}",
+        other.writes()
+    );
+
+    // Prove the input reached the control. A fresh press on B must survive
+    // a refresh of the same keyboard, here a change to the alerts switch.
+    let alerts = "1190,260 65x40";
+    let before = capture(alerts).await;
+    input(press).await;
+    api.call::<_, _, bool>("SetNotifications", &(false,))
+        .await
+        .unwrap();
+    eventually("GTK updated alerts", LIMIT, async || {
+        capture(alerts).await != before
+    })
+    .await;
+    let (expected, readback): (&[u8], _) = match gesture {
+        ChargerPress::Limit => (b"limit:\x01", control_value(5, 2, 0x03)),
+        _ => (b"stop", control_value(6, 2, 0x04)),
+    };
+    other.set_read(readback);
+    input(release).await;
+    eventually("readback after a fresh click on B", LIMIT, async || {
+        get_state(&api).await.charger.seconds == Some(2)
+    })
+    .await;
+    assert_eq!(other.writes(), [expected]);
+    ui.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/check-popover.sh in a private headless compositor"]
+async fn gtk_held_stop_does_not_follow_the_keyboard() {
+    held_charger_click(ChargerPress::Stop).await;
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/check-popover.sh in a private headless compositor"]
+async fn gtk_held_space_on_stop_does_not_follow_the_keyboard() {
+    held_charger_click(ChargerPress::Space).await;
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/check-popover.sh in a private headless compositor"]
+async fn gtk_held_space_does_not_repeat_on_the_replacement() {
+    held_charger_click(ChargerPress::RepeatedSpace).await;
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/check-popover.sh in a private headless compositor"]
+async fn gtk_held_limit_does_not_follow_the_keyboard() {
+    held_charger_click(ChargerPress::Limit).await;
+}
+
+async fn charger_items(menu: &Proxy<'_>) -> (i32, i32) {
+    let (_, (_, _, children)) = layout(menu).await;
+    let items = children
+        .into_iter()
+        .map(|child| MenuItem::try_from(child).unwrap());
+    let ids: HashMap<_, _> = items
+        .filter_map(|(id, mut props, _)| {
+            Some((String::try_from(props.remove("label")?).unwrap(), id))
+        })
+        .collect();
+    (ids["80% Charge Limit"], ids["Stop Charging"])
+}
+
+#[tokio::test]
+async fn stale_tray_clicks_after_refresh_never_write_to_the_replacement() {
+    let mut f = Fixture::new().await;
+    f.config.enable_tray = true;
+    let (api, first, original, other) = two_keyboards(&f).await;
+    let menu = menu(&api).await;
+    let (limit, stop) = charger_items(&menu).await;
+    first.set_connected(false).await;
+    assert_eq!(
+        refresh(&api).await.ble_address.as_deref(),
+        Some("AA:BB:CC:DD:EE:02")
+    );
+    // A second host can already have fetched the replacement's layout.
+    let (new_limit, new_stop) = charger_items(&menu).await;
+    click(&menu, stop).await;
+    let events =
+        [limit, stop, MENU_ID_NOTIFICATIONS].map(|id| (id, "clicked", Value::from(0), 0u32));
+    let missing: Vec<i32> = menu
+        .call("EventGroup", &(events.as_slice(),))
+        .await
+        .unwrap();
+    eventually("notification toggle", LIMIT, async || {
+        !get_state(&api).await.notifications_enabled
+    })
+    .await;
+    assert!(original.writes().is_empty());
+    assert!(
+        other.writes().is_empty(),
+        "stale writes: {:?}",
+        other.writes()
+    );
+    assert_eq!(missing, [limit, stop]);
+    assert_ne!(limit, new_limit);
+    assert_ne!(stop, new_stop);
+
+    click(&menu, new_stop).await;
+    eventually("stop on the new layout", LIMIT, async || {
+        !other.writes().is_empty()
+    })
+    .await;
+    assert_eq!(other.writes(), [b"stop"]);
+}
+
+#[tokio::test]
+async fn targeted_charger_commands_survive_updates_to_the_same_keyboard() {
+    let f = Fixture::new().await;
+    let control = f.hatsu().await;
+    let api = f.start().await;
+    wait_for_hatsu(&api).await;
+    let target = get_state(&api).await.charger_target.unwrap();
+    control.set_read(control_value(5, 2, 0x04));
+    assert_eq!(refresh(&api).await.charger_target, Some(target));
+
+    control.set_read(control_value(5, 3, 0x03));
+    api.call::<_, _, String>("SetChargeLimitFor", &(target, "on"))
+        .await
+        .unwrap();
+    api.call::<_, _, String>("StopChargingFor", &(target,))
+        .await
+        .unwrap();
+    assert_eq!(control.writes(), [b"limit:\x01".to_vec(), b"stop".to_vec()]);
+}
+
 #[tokio::test]
 async fn charge_commands_publish_readback_and_return_it() {
     let f = Fixture::new().await;
@@ -471,6 +780,35 @@ async fn charge_commands_publish_readback_and_return_it() {
     assert_eq!(stopped, next_state(&mut changes).await);
     assert_eq!(stopped, get_state(&api).await);
     assert_eq!(control.writes(), [b"limit:\x01".to_vec(), b"stop".to_vec()]);
+}
+
+#[tokio::test]
+async fn concurrent_limit_changes_send_only_one_write() {
+    // Race the second command against both the preflight and the confirmation read.
+    for read in [1, 2] {
+        let f = Fixture::new().await;
+        let control = f.hatsu().await;
+        let api = f.start().await;
+        wait_for_hatsu(&api).await;
+        let before = control.reads();
+        control.set_read_delay(Duration::from_millis(150));
+        control.queue_reads([control_value(5, 1, 0x04), control_value(5, 2, 0x03)]);
+
+        let on = api.call("SetChargeLimit", &("on",));
+        let off = async {
+            eventually("policy read", LIMIT, async || {
+                control.reads() >= before + read
+            })
+            .await;
+            api.call::<_, _, String>("SetChargeLimit", &("off",)).await
+        };
+        let (on, off) = tokio::join!(on, off);
+        let state = decode(on.unwrap());
+        assert_eq!(control.writes(), [b"limit:\x01"], "during read {read}");
+        assert_eq!(state.charger.limit80_effective, Some(true));
+        let err = off.unwrap_err();
+        assert!(err.to_string().contains("pending"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -569,9 +907,10 @@ async fn tray_refresh_and_menu_commands_reach_the_daemon() {
     assert!(!next_state(&mut changes).await.notifications_enabled);
     assert!(!get_state(&api).await.notifications_enabled);
 
+    let (limit, stop) = charger_items(&menu).await;
     for (flags, on) in [(0x03, true), (0x04, false)] {
         control.set_read(control_value(5, 4, flags));
-        click(&menu, MENU_ID_LIMIT_TOGGLE).await;
+        click(&menu, limit).await;
         assert_eq!(
             next_state(&mut changes).await.charger.limit80_effective,
             Some(on)
@@ -579,7 +918,7 @@ async fn tray_refresh_and_menu_commands_reach_the_daemon() {
     }
 
     control.set_write(Reply::Error("Rejected"));
-    click(&menu, MENU_ID_STOP_CHARGING).await;
+    click(&menu, stop).await;
     let failure = notifications.next().await;
     assert!(failure.summary.contains("action failed"));
     assert!(failure.body.contains("Rejected"));

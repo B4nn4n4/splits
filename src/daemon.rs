@@ -10,15 +10,14 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
 use zbus::{Connection, MatchRule, MessageStream, interface};
 
-use crate::ble::{BATTERY_IFACE, BLUEZ_BUS, BluezBackend, CommandError};
+use crate::ble::{BATTERY_IFACE, BLUEZ_BUS, BluezBackend, CommandError, KEYBOARD_CHANGED};
 use crate::client;
 use crate::icon::IconPalette;
 use crate::notify::{Alert, NotificationTracker, Urgency};
 use crate::protocol::{KeyboardState, merge_keyboard_states};
 use crate::tray::{
-    DBusMenu, MENU_ID_LIMIT_TOGGLE, MENU_ID_NOTIFICATIONS, MENU_ID_OPEN, MENU_ID_REFRESH,
-    MENU_ID_ROOT, MENU_ID_STOP_CHARGING, MENU_PATH, SNI_PATH, SNW_BUS, StatusNotifierItem,
-    TrayCommand, register_tray_item,
+    DBusMenu, MENU_ID_NOTIFICATIONS, MENU_ID_OPEN, MENU_ID_REFRESH, MENU_ID_ROOT, MENU_PATH,
+    SNI_PATH, SNW_BUS, StatusNotifierItem, TrayCommand, charger_menu_ids, register_tray_item,
 };
 use crate::usb::{UsbRoots, UsbScanner};
 use crate::{BUS_NAME, IFACE_NAME, OBJ_PATH};
@@ -196,13 +195,20 @@ impl DaemonCore {
         // Merge with the current setting in the same critical section as the
         // write so a concurrent SetNotifications cannot be overwritten.
         let mut state = self.state.write().unwrap();
-        *state = merge_keyboard_states(
+        let mut next = merge_keyboard_states(
             ble_state,
             usb_list,
             state.notifications_enabled,
             self.low_threshold,
             now,
         );
+        // Use the first poll of each selection as its ID. Ordinary refreshes
+        // keep existing controls valid, even if the battery reading changed.
+        if next.charger.supported && next.ble_path.is_some() {
+            let same = next.ble_path == state.ble_path && next.ble_address == state.ble_address;
+            next.charger_target = state.charger_target.filter(|_| same).or(Some(polls));
+        }
+        *state = next;
         // Alerts can become eligible even when the readings haven't changed.
         self.notifier.lock().unwrap().evaluate(&state)
     }
@@ -220,24 +226,47 @@ impl DaemonCore {
         }
     }
 
-    async fn set_charge_limit(&self, policy: &str) -> Result<String, CommandError> {
+    async fn set_charge_limit(
+        &self,
+        policy: &str,
+        shown: &KeyboardState,
+    ) -> Result<String, CommandError> {
         let ble = self
             .ble
             .as_ref()
             .ok_or_else(|| "System BlueZ bus unavailable".to_string())?;
-        let result = ble.set_charge_limit(policy).await;
+        let result = ble.set_charge_limit_for(policy, Some(shown)).await;
         self.poll_once(result.is_ok()).await;
         result.map(|_| self.state_json())
     }
 
-    async fn stop_charging(&self) -> Result<String, CommandError> {
+    async fn stop_charging(&self, shown: &KeyboardState) -> Result<String, CommandError> {
         let ble = self
             .ble
             .as_ref()
             .ok_or_else(|| "System BlueZ bus unavailable".to_string())?;
-        let result = ble.stop_charging().await;
+        let result = ble.stop_charging_for(Some(shown)).await;
         self.poll_once(result.is_ok()).await;
         result.map(|_| self.state_json())
+    }
+
+    async fn tray_charger_action(&self, id: i32) -> Result<(), CommandError> {
+        // The tray toggle and its target must come from the same snapshot.
+        // The keyboard may have changed since DBusMenu queued this item.
+        let shown = self.state.read().unwrap().clone();
+        let (limit, stop) = charger_menu_ids(&shown).ok_or(KEYBOARD_CHANGED)?;
+        if id == limit {
+            let policy = match shown.charger.limit80_effective {
+                Some(true) => "off",
+                _ => "on",
+            };
+            self.set_charge_limit(policy, &shown).await?;
+        } else if id == stop {
+            self.stop_charging(&shown).await?;
+        } else {
+            return Err(KEYBOARD_CHANGED.into());
+        }
+        Ok(())
     }
 
     async fn set_notifications(&self, enabled: bool) -> bool {
@@ -276,14 +305,7 @@ impl DaemonCore {
                         self.set_notifications(!cur).await;
                         Ok(())
                     }
-                    MENU_ID_LIMIT_TOGGLE => {
-                        let cur_on =
-                            self.state.read().unwrap().charger.limit80_effective == Some(true);
-                        let next = if cur_on { "off" } else { "on" };
-                        self.set_charge_limit(next).await.map(|_| ())
-                    }
-                    MENU_ID_STOP_CHARGING => self.stop_charging().await.map(|_| ()),
-                    _ => Ok(()),
+                    _ => self.tray_charger_action(id).await,
                 };
                 if let Err(err) = res {
                     eprintln!("splitsd: menu action {id} failed: {err}");
@@ -310,6 +332,18 @@ struct SplitsApi {
     core: Arc<DaemonCore>,
 }
 
+impl SplitsApi {
+    // CLI calls act on the current keyboard. Popover calls must still match
+    // the selection that GTK rendered. Both pass this snapshot to discovery.
+    fn charger_snapshot(&self, target: Option<u64>) -> zbus::fdo::Result<KeyboardState> {
+        let state = self.core.state.read().unwrap();
+        if target.is_some() && state.charger_target != target {
+            return Err(zbus::fdo::Error::Failed(KEYBOARD_CHANGED.into()));
+        }
+        Ok(state.clone())
+    }
+}
+
 #[interface(name = "dev.b4nn4n4.Splits1")]
 impl SplitsApi {
     fn get_state(&self) -> String {
@@ -322,14 +356,29 @@ impl SplitsApi {
     }
 
     async fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
+        let shown = self.charger_snapshot(None)?;
         self.core
-            .set_charge_limit(&policy)
+            .set_charge_limit(&policy, &shown)
             .await
             .map_err(command_error)
     }
 
     async fn stop_charging(&self) -> zbus::fdo::Result<String> {
-        self.core.stop_charging().await.map_err(command_error)
+        let shown = self.charger_snapshot(None)?;
+        self.core.stop_charging(&shown).await.map_err(command_error)
+    }
+
+    async fn set_charge_limit_for(&self, target: u64, policy: String) -> zbus::fdo::Result<String> {
+        let shown = self.charger_snapshot(Some(target))?;
+        self.core
+            .set_charge_limit(&policy, &shown)
+            .await
+            .map_err(command_error)
+    }
+
+    async fn stop_charging_for(&self, target: u64) -> zbus::fdo::Result<String> {
+        let shown = self.charger_snapshot(Some(target))?;
+        self.core.stop_charging(&shown).await.map_err(command_error)
     }
 
     async fn set_notifications(&self, enabled: bool) -> bool {

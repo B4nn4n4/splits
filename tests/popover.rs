@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{PrivateBus, eventually};
-use splits::popover::{Action, Daemon, Update, run_worker, view};
+use splits::popover::{Action, Target, Update, run_worker, view};
 use splits::protocol::{HalfBattery, HatsuChargerState, KeyboardState};
 use splits::{BUS_NAME, IFACE_NAME, OBJ_PATH};
 use tokio::process::Command;
@@ -20,6 +20,7 @@ fn keyboard() -> KeyboardState {
         connected: true,
         name: Some("Hatsu".into()),
         transport: "ble".into(),
+        charger_target: Some(42),
         left: HalfBattery {
             available: true,
             level: Some(53),
@@ -94,11 +95,13 @@ impl FakeDaemon {
         Ok(serde_json::to_string(&keyboard()).unwrap())
     }
 
-    async fn set_charge_limit(
+    async fn set_charge_limit_for(
         &self,
+        target: u64,
         policy: String,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<String> {
+        assert_eq!(target, 42);
         self.writes.fetch_add(1, Ordering::SeqCst);
         if self.hang_on_write {
             std::future::pending::<()>().await;
@@ -117,10 +120,12 @@ impl FakeDaemon {
         Ok(serde_json::to_string(&state).unwrap())
     }
 
-    async fn stop_charging(
+    async fn stop_charging_for(
         &self,
+        target: u64,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<String> {
+        assert_eq!(target, 42);
         self.writes.fetch_add(1, Ordering::SeqCst);
         if self.reject {
             return Err(zbus::fdo::Error::Failed("stop rejected".into()));
@@ -292,9 +297,9 @@ async fn emit(conn: &Connection, state: &KeyboardState) {
 }
 
 struct Worker {
-    actions: mpsc::UnboundedSender<(Daemon, Action)>,
-    /// The daemon behind the last update, which is what a click refers to.
-    shown: Daemon,
+    actions: mpsc::UnboundedSender<(Target, Action)>,
+    /// The daemon and keyboard behind the last update, which is what a click refers to.
+    shown: Target,
     states: mpsc::UnboundedReceiver<Update>,
     task: tokio::task::JoinHandle<zbus::Result<()>>,
 }
@@ -310,7 +315,7 @@ impl Worker {
         let task = tokio::spawn(async move { run_worker(&conn, state_tx, action_rx).await });
         Self {
             actions,
-            shown: None,
+            shown: Target::default(),
             states,
             task,
         }
@@ -329,7 +334,7 @@ impl Worker {
             .await
             .expect("missing popover update")
             .expect("worker exited");
-        self.shown = update.daemon.clone();
+        self.shown = update.target();
         update
     }
 
@@ -362,6 +367,24 @@ async fn worker_refreshes_on_open_and_sends_each_action() {
     assert_eq!(view(Some(&worker.next().await)).subtitle, "DISCONNECTED");
     drop(worker.actions);
     timeout(LIMIT, worker.task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_snapshot_without_a_charger_target_cannot_send_hardware_commands() {
+    let bus = PrivateBus::start();
+    let daemon = FakeDaemon::default();
+    let server = daemon.serve(&bus).await;
+    let mut worker = Worker::start(&bus).await;
+    worker.next().await;
+    worker.next().await;
+    let mut legacy = keyboard();
+    legacy.charger_target = None;
+    emit(&server, &legacy).await;
+    assert_eq!(worker.next().await, legacy);
+    worker.click(Action::StopCharging);
+    let update = worker.receive().await;
+    assert!(update.warning.unwrap().contains("Restart splitsd"));
+    assert_eq!(daemon.writes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -596,7 +619,7 @@ async fn a_click_during_a_restart_never_reaches_the_replacement() {
     });
     let mut update = async || timeout(LIMIT, states.recv()).await.unwrap().unwrap();
     update().await;
-    let shown = update().await.daemon;
+    let shown = update().await.target();
 
     let (confirm, confirmed) = oneshot::channel();
     freeze.send(confirm).unwrap();
