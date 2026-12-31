@@ -52,14 +52,17 @@ impl FakeDaemon {
 
 #[zbus::interface(name = "dev.b4nn4n4.Splits1")]
 impl FakeDaemon {
-    async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> String {
+    async fn get_state(&self, #[zbus(connection)] conn: &Connection) -> zbus::fdo::Result<String> {
         if matches!(self, Self::Hung) {
             std::future::pending::<()>().await;
+        }
+        if matches!(self, Self::Reject) {
+            return Err(zbus::fdo::Error::Failed("state unavailable".into()));
         }
         if matches!(self, Self::ChangesDuringGet) {
             emit(conn, &disconnected()).await;
         }
-        keyboard()
+        Ok(keyboard())
     }
 
     fn refresh(&self) -> String {
@@ -399,6 +402,54 @@ async fn watch_reports_daemon_exit_and_replacement() {
         assert_eq!(next().await, initial);
         child.kill().await.unwrap();
     }
+}
+
+async fn check_failed_reconnect(args: &[&str], replacement: FakeDaemon, error: &str) {
+    let bus = PrivateBus::start();
+    let daemon = FakeDaemon::Ready.serve(&bus).await;
+    let mut child = cli(&bus, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut next = async || {
+        timeout(LIMIT, lines.next_line())
+            .await
+            .expect("missing watch output")
+            .unwrap()
+            .expect("watch exited")
+    };
+    let initial = next().await;
+    daemon.close().await.unwrap();
+    assert_ne!(next().await, initial);
+
+    let replacement = replacement.serve(&bus).await;
+    let warning = timeout(LIMIT, errors.next_line())
+        .await
+        .expect("missing reconnect warning")
+        .unwrap()
+        .unwrap();
+    assert!(warning.contains(error), "{warning}");
+    emit(&replacement, &keyboard()).await;
+    assert_eq!(next().await, initial);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn watch_keeps_listening_when_the_replacement_times_out() {
+    check_failed_reconnect(&["watch"], FakeDaemon::Hung, "GetState timed out").await;
+}
+
+#[tokio::test]
+async fn waybar_watch_keeps_listening_when_the_replacement_rejects_get_state() {
+    check_failed_reconnect(
+        &["waybar", "--watch"],
+        FakeDaemon::Reject,
+        "state unavailable",
+    )
+    .await;
 }
 
 #[tokio::test]

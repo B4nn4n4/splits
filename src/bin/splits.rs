@@ -109,14 +109,17 @@ async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string())?;
     let emit = |payload: &str| emit_line(payload, waybar, show_disconnected);
-    let follow = async || {
+    let follow = async |startup: bool| {
         // Queue changes from the daemon while the initial snapshot is in flight.
         let mut changes = proxy
             .receive_signal("StateChanged")
             .await
             .map_err(io::Error::other)?;
-        let initial = client::get_state(&proxy).await.map_err(io::Error::other)?;
-        emit(&initial)?;
+        match client::get_state(&proxy).await {
+            Ok(initial) => emit(&initial)?,
+            Err(err) if startup => return Err(io::Error::other(err)),
+            Err(err) => eprintln!("splits: failed to read state after reconnect: {err}"),
+        }
         while let Some(message) = changes.next().await {
             if let Ok(payload) = message.body().deserialize::<String>() {
                 emit(&payload)?;
@@ -127,12 +130,14 @@ async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> 
 
     // Try GetState immediately at startup. On a restart, discard the previous
     // owner's buffered signals and any pending GetState along with it.
+    let mut startup = true;
     let mut online = true;
     let result = loop {
         tokio::select! {
             biased;
             change = owners.next() => {
                 let Some(owner) = change else { return Ok(()) };
+                startup = false;
                 online = owner.is_some();
                 if !online {
                     let offline = serde_json::to_string(&KeyboardState::default())
@@ -142,7 +147,7 @@ async fn cmd_watch(waybar: bool, show_disconnected: bool) -> Result<(), String> 
                     }
                 }
             }
-            result = follow(), if online => break result,
+            result = follow(startup), if online => break result,
         }
     };
     match result {
