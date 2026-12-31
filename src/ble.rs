@@ -298,12 +298,21 @@ impl BluezBackend {
         }))
     }
 
-    async fn control_path(&self) -> Result<String, String> {
+    async fn control_path(&self, shown: Option<&KeyboardState>) -> Result<String, String> {
+        const NO_CONTROL: &str = "No connected Hatsu keyboard with charge control over BLE";
         // BlueZ can retain GATT objects after a disconnect. Recheck Device1 on every command.
-        self.selected_device(self.call_timeout)
+        let dev = self
+            .selected_device(self.call_timeout)
             .await?
-            .and_then(|dev| dev.hatsu_control_char)
-            .ok_or_else(|| "No connected Hatsu keyboard with charge control over BLE".to_string())
+            .ok_or(NO_CONTROL)?;
+        // Only a direct CLI command has no displayed keyboard to match.
+        if let Some(shown) = shown
+            && (shown.ble_path.as_deref() != Some(dev.path.as_str())
+                || shown.ble_address != dev.address)
+        {
+            return Err("Keyboard changed. Check the displayed keyboard and try again.".into());
+        }
+        dev.hatsu_control_char.ok_or_else(|| NO_CONTROL.into())
     }
 
     pub async fn poll(&self) -> Option<KeyboardState> {
@@ -475,8 +484,16 @@ impl BluezBackend {
     }
 
     pub async fn set_charge_limit(&self, policy: &str) -> Result<HatsuChargerState, CommandError> {
+        self.set_charge_limit_for(policy, None).await
+    }
+
+    pub(crate) async fn set_charge_limit_for(
+        &self,
+        policy: &str,
+        shown: Option<&KeyboardState>,
+    ) -> Result<HatsuChargerState, CommandError> {
         let payload = encode_hatsu_limit_command(policy)?;
-        let path = self.control_path().await?;
+        let path = self.control_path(shown).await?;
         self.limit_status(&path, false).await?;
         self.write_gatt_value(&path, &payload).await?;
 
@@ -501,7 +518,14 @@ impl BluezBackend {
     }
 
     pub async fn stop_charging(&self) -> Result<(), CommandError> {
-        let path = self.control_path().await?;
+        self.stop_charging_for(None).await
+    }
+
+    pub(crate) async fn stop_charging_for(
+        &self,
+        shown: Option<&KeyboardState>,
+    ) -> Result<(), CommandError> {
+        let path = self.control_path(shown).await?;
         let payload = encode_hatsu_stop_command();
         self.write_gatt_value(&path, &payload).await
     }

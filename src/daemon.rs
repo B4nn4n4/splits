@@ -220,12 +220,18 @@ impl DaemonCore {
         }
     }
 
-    async fn set_charge_limit(&self, policy: &str) -> Result<String, CommandError> {
+    async fn set_charge_limit(&self, policy: Option<&str>) -> Result<String, CommandError> {
         let ble = self
             .ble
             .as_ref()
             .ok_or_else(|| "System BlueZ bus unavailable".to_string())?;
-        let result = ble.set_charge_limit(policy).await;
+        // The tray toggle and its target must come from the same snapshot.
+        let shown = self.state.read().unwrap().clone();
+        let policy = policy.unwrap_or(match shown.charger.limit80_effective {
+            Some(true) => "off",
+            _ => "on",
+        });
+        let result = ble.set_charge_limit_for(policy, Some(&shown)).await;
         self.poll_once(result.is_ok()).await;
         result.map(|_| self.state_json())
     }
@@ -235,7 +241,8 @@ impl DaemonCore {
             .ble
             .as_ref()
             .ok_or_else(|| "System BlueZ bus unavailable".to_string())?;
-        let result = ble.stop_charging().await;
+        let shown = self.state.read().unwrap().clone();
+        let result = ble.stop_charging_for(Some(&shown)).await;
         self.poll_once(result.is_ok()).await;
         result.map(|_| self.state_json())
     }
@@ -276,12 +283,7 @@ impl DaemonCore {
                         self.set_notifications(!cur).await;
                         Ok(())
                     }
-                    MENU_ID_LIMIT_TOGGLE => {
-                        let cur_on =
-                            self.state.read().unwrap().charger.limit80_effective == Some(true);
-                        let next = if cur_on { "off" } else { "on" };
-                        self.set_charge_limit(next).await.map(|_| ())
-                    }
+                    MENU_ID_LIMIT_TOGGLE => self.set_charge_limit(None).await.map(|_| ()),
                     MENU_ID_STOP_CHARGING => self.stop_charging().await.map(|_| ()),
                     _ => Ok(()),
                 };
@@ -323,7 +325,7 @@ impl SplitsApi {
 
     async fn set_charge_limit(&self, policy: String) -> zbus::fdo::Result<String> {
         self.core
-            .set_charge_limit(&policy)
+            .set_charge_limit(Some(&policy))
             .await
             .map_err(command_error)
     }

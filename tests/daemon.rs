@@ -452,6 +452,48 @@ async fn wait_for_hatsu(api: &Proxy<'_>) {
 }
 
 #[tokio::test]
+async fn charge_commands_never_follow_a_disconnect_to_another_keyboard() {
+    for method in ["StopCharging", "SetChargeLimit"] {
+        let f = Fixture::new().await;
+        let first = f.bluez.device("Hatsu Left", "AA:BB:CC:DD:EE:01").await;
+        let original = first
+            .characteristic(HATSU_CONTROL_UUID, control_value(5, 1, 0x04))
+            .await;
+        let other = f.hatsu().await;
+        let api = f.start().await;
+        wait_for_hatsu(&api).await;
+        assert_eq!(
+            get_state(&api).await.ble_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:01")
+        );
+
+        // Act before the daemon processes the disconnect signal.
+        first.set_connected(false).await;
+        let result = if method == "SetChargeLimit" {
+            api.call::<_, _, String>(method, &("on",)).await
+        } else {
+            api.call::<_, _, String>(method, &()).await
+        };
+        assert!(
+            original.writes().is_empty(),
+            "{method} reached a stale handle"
+        );
+        assert!(
+            other.writes().is_empty(),
+            "{method} reached the other keyboard"
+        );
+        assert!(
+            matches!(result, Err(zbus::Error::MethodError(..))),
+            "{result:?}"
+        );
+        assert_eq!(
+            get_state(&api).await.ble_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:02")
+        );
+    }
+}
+
+#[tokio::test]
 async fn charge_commands_publish_readback_and_return_it() {
     let f = Fixture::new().await;
     let control = f.hatsu().await;
