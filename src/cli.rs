@@ -7,7 +7,7 @@ use zbus::Connection;
 use crate::ble::BluezBackend;
 use crate::client;
 use crate::protocol::{KeyboardState, format_waybar_payload, merge_keyboard_states};
-use crate::usb::{UsbRoots, scan_usb_keyboards_in};
+use crate::usb::{UsbRoots, UsbScanner};
 
 pub enum Snapshot {
     Status { pretty: bool },
@@ -33,7 +33,7 @@ impl Snapshot {
         let raw = match raw {
             Some(raw) => raw,
             None => {
-                let state = direct_poll(system.await.ok(), roots, filter).await;
+                let state = direct_poll(system, roots, filter).await;
                 serde_json::to_string(&state).unwrap()
             }
         };
@@ -50,12 +50,17 @@ impl Snapshot {
     }
 }
 
-async fn direct_poll(system: Option<Connection>, roots: &UsbRoots, filter: &str) -> KeyboardState {
-    let ble_state = match system {
-        Some(sys_bus) => BluezBackend::new(sys_bus, filter.to_string()).poll().await,
-        None => None,
+async fn direct_poll(
+    system: impl Future<Output = zbus::Result<Connection>>,
+    roots: &UsbRoots,
+    filter: &str,
+) -> KeyboardState {
+    let ble = async {
+        let bus = system.await.ok()?;
+        BluezBackend::new(bus, filter.to_string()).poll().await
     };
-    let usb_list = scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, filter);
+    let mut usb = UsbScanner::default();
+    let (ble_state, usb_list) = tokio::join!(ble, usb.scan(roots, filter));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

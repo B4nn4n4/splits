@@ -3,6 +3,10 @@ use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::sync::oneshot::{self, error::TryRecvError};
+use tokio::time::timeout;
 
 use crate::protocol::{
     HalfBattery, KeyboardState, decode_usb_feature2, infer_model, is_zmk_usb_battery_descriptor,
@@ -181,6 +185,41 @@ pub fn scan_usb_keyboards_in(
         results.push(ks);
     }
     results
+}
+
+/// The kernel gives up on a USB request after five seconds.
+const USB_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Scans USB without letting a stuck device hold up the caller. Keeps a scan that
+/// outlived its caller.
+#[derive(Default)]
+pub struct UsbScanner {
+    running: Option<oneshot::Receiver<Vec<KeyboardState>>>,
+}
+
+impl UsbScanner {
+    /// Finds nothing if the scan takes too long or an earlier one is still stuck.
+    pub async fn scan(&mut self, roots: &UsbRoots, name_filter: &str) -> Vec<KeyboardState> {
+        // An expired scan is out of date whenever it ends. Only make sure it is over.
+        if let Some(expired) = &mut self.running
+            && expired.try_recv() == Err(TryRecvError::Empty)
+        {
+            return Vec::new();
+        }
+        let (done, scan) = oneshot::channel();
+        let filter = name_filter.to_string();
+        let roots = roots.clone();
+        // The runtime would wait for a blocking task when the process exits.
+        std::thread::spawn(move || {
+            let found = scan_usb_keyboards_in(&roots.sys_hidraw, &roots.dev, &filter);
+            let _ = done.send(found);
+        });
+        let found = timeout(USB_TIMEOUT, self.running.insert(scan)).await;
+        if found.is_ok() {
+            self.running = None;
+        }
+        found.ok().and_then(Result::ok).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
