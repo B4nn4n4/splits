@@ -148,6 +148,11 @@ button.splits-danger:hover {
     font-size: 11px;
     color: #828a9a;
 }
+.splits-warning {
+    margin-top: 6px;
+    font-size: 12px;
+    color: #fca5a5;
+}
 "#;
 
 struct HalfRowWidgets {
@@ -232,7 +237,8 @@ fn update_header_icon(img: &Image, st: &KeyboardState) {
 fn apply_state(w: &UiWidgets, update: &Update) {
     *w.daemon.borrow_mut() = update.daemon.clone();
     let st = update.state.as_ref();
-    w.warning.set_text(update.warning.unwrap_or_default());
+    w.warning
+        .set_text(update.warning.as_deref().unwrap_or_default());
     w.warning.set_visible(update.warning.is_some());
     update_header_icon(&w.icon_img, st.unwrap_or(&KeyboardState::default()));
     let view = popover::view(st);
@@ -429,9 +435,10 @@ fn main() {
         card.append(&notif_row);
 
         let warning = Label::new(None);
-        warning.add_css_class("splits-toggle-sub");
+        warning.add_css_class("splits-warning");
         warning.set_xalign(0.0);
         warning.set_wrap(true);
+        warning.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         warning.set_max_width_chars(38);
         warning.set_visible(false);
         card.append(&warning);

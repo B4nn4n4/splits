@@ -161,7 +161,17 @@ pub struct Update {
     /// Where `state` comes from. Actions go back to this daemon only.
     pub daemon: Daemon,
     pub state: Option<KeyboardState>,
-    pub warning: Option<&'static str>,
+    pub warning: Option<String>,
+}
+
+fn charger_warning(error: zbus::Error) -> String {
+    if client::timed_out(&error) {
+        return client::TIMEOUT_WARNING.into();
+    }
+    match error {
+        zbus::Error::MethodError(_, Some(message), _) if !message.trim().is_empty() => message,
+        other => other.to_string(),
+    }
 }
 
 pub async fn run_worker(
@@ -248,9 +258,7 @@ async fn follow_daemon(
                     Err(err) => {
                         // GTK moved the switch already. Reapply the daemon's state,
                         // or the last confirmed state if the read also failed.
-                        if hardware && client::timed_out(&err) {
-                            current.warning = Some(client::TIMEOUT_WARNING);
-                        }
+                        current.warning = hardware.then(|| charger_warning(err));
                         current.state = snapshot(proxy).await.or(current.state);
                     }
                 }
