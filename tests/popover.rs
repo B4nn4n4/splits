@@ -117,12 +117,18 @@ impl FakeDaemon {
         Ok(serde_json::to_string(&state).unwrap())
     }
 
-    async fn stop_charging(&self, #[zbus(connection)] conn: &Connection) -> String {
+    async fn stop_charging(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+    ) -> zbus::fdo::Result<String> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.reject {
+            return Err(zbus::fdo::Error::Failed("stop rejected".into()));
+        }
         let mut state = keyboard();
         state.charger.can_stop = false;
         emit(conn, &state).await;
-        serde_json::to_string(&state).unwrap()
+        Ok(serde_json::to_string(&state).unwrap())
     }
 
     async fn set_notifications(
@@ -372,7 +378,7 @@ async fn worker_keeps_changes_during_the_initial_snapshot_even_if_refresh_fails(
     assert_eq!(worker.next().await, KeyboardState::default());
 }
 
-async fn check_rejection(action: Action) {
+async fn check_rejection(action: Action, warning: Option<&str>) {
     let bus = PrivateBus::start();
     let _daemon = FakeDaemon {
         reject: true,
@@ -385,20 +391,28 @@ async fn check_rejection(action: Action) {
     assert_eq!(worker.next().await, keyboard());
     worker.click(action);
     // GTK already moved the switch. It needs a new update even if the state didn't change.
-    let actual = worker.next().await;
-    let v = view(Some(&actual));
-    assert!(!v.charger.unwrap().limit_active);
+    let update = worker.receive().await;
+    assert_eq!(update.warning.as_deref(), warning);
+    let v = view(update.state.as_ref());
+    let charger = v.charger.unwrap();
+    assert!(!charger.limit_active);
+    assert!(charger.can_stop);
     assert!(v.notifications);
 }
 
 #[tokio::test]
 async fn rejected_limit_change_restores_the_effective_limit() {
-    check_rejection(Action::SetLimit(true)).await;
+    check_rejection(Action::SetLimit(true), Some("write rejected")).await;
+}
+
+#[tokio::test]
+async fn rejected_stop_shows_the_error_and_keeps_stop_available() {
+    check_rejection(Action::StopCharging, Some("stop rejected")).await;
 }
 
 #[tokio::test]
 async fn rejected_alert_change_restores_the_notification_switch() {
-    check_rejection(Action::SetNotifications(false)).await;
+    check_rejection(Action::SetNotifications(false), None).await;
 }
 
 #[tokio::test]
@@ -459,7 +473,7 @@ async fn a_slow_write_does_not_block_updates_and_reports_an_uncertain_result() {
     assert_eq!(worker.next().await, KeyboardState::default());
     let result = worker.receive().await;
     assert_eq!(
-        result.warning,
+        result.warning.as_deref(),
         Some("Command timed out. The keyboard may still have applied it.")
     );
     assert_eq!(result.state, Some(keyboard()));
