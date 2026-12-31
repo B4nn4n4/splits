@@ -21,6 +21,8 @@ const GATT_SVC_IFACE: &str = "org.bluez.GattService1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 pub const BATTERY_IFACE: &str = "org.bluez.Battery1";
 const LIMIT_SAVE_PENDING: &str = "80% charging policy save already pending";
+pub(crate) const KEYBOARD_CHANGED: &str =
+    "Keyboard changed. Check the displayed keyboard and try again.";
 
 pub type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
@@ -314,7 +316,7 @@ impl BluezBackend {
             && (shown.ble_path.as_deref() != Some(dev.path.as_str())
                 || shown.ble_address != dev.address)
         {
-            return Err("Keyboard changed. Check the displayed keyboard and try again.".into());
+            return Err(KEYBOARD_CHANGED.into());
         }
         dev.hatsu_control_char.ok_or_else(|| NO_CONTROL.into())
     }

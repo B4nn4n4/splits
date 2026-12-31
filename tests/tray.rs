@@ -105,6 +105,7 @@ fn charging() -> KeyboardState {
         connected: true,
         name: Some("Hatsu Left".into()),
         model: Some("Hatsu".into()),
+        charger_target: Some(0),
         left: HalfBattery {
             available: true,
             level: Some(12),

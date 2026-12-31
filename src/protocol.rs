@@ -123,6 +123,9 @@ pub struct KeyboardState {
     pub ble_address: Option<String>,
     #[serde(skip_serializing, default)]
     pub ble_path: Option<String>,
+    /// Opaque ID of this daemon's current charger selection. Never expose the BlueZ path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charger_target: Option<u64>,
     pub left: HalfBattery,
     pub right: HalfBattery,
     pub charger: HatsuChargerState,
@@ -143,6 +146,7 @@ impl Default for KeyboardState {
             transport: "none".to_string(),
             ble_address: None,
             ble_path: None,
+            charger_target: None,
             left: HalfBattery::default(),
             right: HalfBattery::default(),
             charger: HatsuChargerState::default(),
@@ -192,6 +196,7 @@ impl KeyboardState {
             && self.model == other.model
             && self.transport == other.transport
             && self.ble_address == other.ble_address
+            && self.charger_target == other.charger_target
             && self.left == other.left
             && self.right == other.right
             && self.charger == other.charger

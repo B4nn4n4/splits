@@ -138,13 +138,21 @@ pub enum Action {
 }
 
 impl Action {
-    async fn send(self, proxy: &Proxy<'_>) -> zbus::Result<()> {
+    async fn send(self, proxy: &Proxy<'_>, charger: Option<u64>) -> zbus::Result<()> {
+        // Never fall back to an untargeted command against an older daemon.
+        let target = || {
+            charger.ok_or_else(|| {
+                zbus::Error::Failure("Restart splitsd to use charger controls.".into())
+            })
+        };
         let reply = match self {
             Self::SetLimit(active) => {
                 let policy = if active { "on" } else { "off" };
-                proxy.call_method("SetChargeLimit", &(policy,)).await
+                proxy
+                    .call_method("SetChargeLimitFor", &(target()?, policy))
+                    .await
             }
-            Self::StopCharging => proxy.call_method("StopCharging", &()).await,
+            Self::StopCharging => proxy.call_method("StopChargingFor", &(target()?,)).await,
             Self::SetNotifications(enabled) => {
                 proxy.call_method("SetNotifications", &(enabled,)).await
             }
@@ -156,12 +164,28 @@ impl Action {
 /// The bus name of one running daemon process, which no later process gets.
 pub type Daemon = Option<OwnedUniqueName>;
 
+/// Bound to the update GTK rendered, even if the worker has already received a newer one.
+#[derive(Clone, Default, PartialEq)]
+pub struct Target {
+    daemon: Daemon,
+    charger: Option<u64>,
+}
+
 #[derive(Clone, Default)]
 pub struct Update {
     /// Where `state` comes from. Actions go back to this daemon only.
     pub daemon: Daemon,
     pub state: Option<KeyboardState>,
     pub warning: Option<String>,
+}
+
+impl Update {
+    pub fn target(&self) -> Target {
+        Target {
+            daemon: self.daemon.clone(),
+            charger: self.state.as_ref().and_then(|state| state.charger_target),
+        }
+    }
 }
 
 fn charger_warning(error: zbus::Error) -> String {
@@ -177,7 +201,7 @@ fn charger_warning(error: zbus::Error) -> String {
 pub async fn run_worker(
     bus: &Connection,
     states: UnboundedSender<Update>,
-    mut actions: UnboundedReceiver<(Daemon, Action)>,
+    mut actions: UnboundedReceiver<(Target, Action)>,
 ) -> zbus::Result<()> {
     let dbus = DBusProxy::new(bus).await?;
     let mut owners = dbus
@@ -204,7 +228,7 @@ async fn follow_daemon(
     bus: &Connection,
     daemon: &Daemon,
     states: &UnboundedSender<Update>,
-    actions: &mut UnboundedReceiver<(Daemon, Action)>,
+    actions: &mut UnboundedReceiver<(Target, Action)>,
 ) -> zbus::Result<()> {
     let Some(name) = daemon else {
         let _ = states.send(Update::default());
@@ -225,15 +249,15 @@ async fn follow_daemon(
     // Handle UI actions serially, but keep listening to the daemon during a
     // slow write. Dropping this stream on an owner change also cancels the wait.
     let replies = futures_util::stream::unfold(actions, |rx| async move {
-        let action = loop {
+        let (charger, action) = loop {
             let (shown, action) = rx.recv().await?;
             // The previous daemon may have shown another keyboard.
-            if shown == *daemon {
-                break action;
+            if shown.daemon == *daemon {
+                break (shown.charger, action);
             }
         };
         let hardware = !matches!(action, Action::SetNotifications(_));
-        Some(((hardware, action.send(proxy).await), rx))
+        Some(((hardware, action.send(proxy, charger).await), rx))
     });
     tokio::pin!(replies);
     loop {

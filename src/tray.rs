@@ -47,6 +47,18 @@ fn ov_i32(v: i32) -> OwnedValue {
     OwnedValue::from(v)
 }
 
+// DBusMenu clicks carry only an item ID, not the layout revision. Keep both
+// IDs stable for a selection and never reuse them for another keyboard.
+pub(crate) fn charger_menu_ids(state: &KeyboardState) -> Option<(i32, i32)> {
+    let target = i32::try_from(state.charger_target?).ok()?;
+    // The first pair is 12 and 15. Later pairs start at 28, past all fixed IDs.
+    let offset = target.checked_mul(16)?;
+    Some((
+        offset + MENU_ID_LIMIT_TOGGLE,
+        offset + MENU_ID_STOP_CHARGING,
+    ))
+}
+
 pub fn build_menu_items(state: &KeyboardState) -> Vec<MenuItem> {
     let mut items: Vec<MenuItem> = Vec::new();
 
@@ -76,17 +88,20 @@ pub fn build_menu_items(state: &KeyboardState) -> Vec<MenuItem> {
 
     push_action(&mut items, MENU_ID_OPEN, "Open Splits");
 
-    if state.connected && state.charger.supported {
+    if state.connected
+        && state.charger.supported
+        && let Some((limit, stop)) = charger_menu_ids(state)
+    {
         push_sep(&mut items, MENU_ID_SEP1);
         push_toggle(
             &mut items,
-            MENU_ID_LIMIT_TOGGLE,
+            limit,
             "80% Charge Limit",
             "checkmark",
             state.charger.limit80_effective == Some(true),
         );
         if state.charger.can_stop {
-            push_action(&mut items, MENU_ID_STOP_CHARGING, "Stop Charging");
+            push_action(&mut items, stop, "Stop Charging");
         }
     }
 
