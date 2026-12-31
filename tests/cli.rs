@@ -4,7 +4,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use common::bluez::{FakeBluez, Reply};
-use common::usb::{UsbFixture, stall, supply};
+use common::usb::{UsbFixture, answer, stall, supply};
 use common::{PrivateBus, TempDir, eventually};
 use serde_json::{Value, json};
 use splits::cli::Snapshot;
@@ -327,7 +327,8 @@ async fn without_a_daemon_stalled_usb_does_not_hold_up_status_or_waybar() {
     level.set_read_delay(Duration::from_secs(4));
     let usb = UsbFixture::new();
     let half = usb.interface(&usb.keyboard(1, "Corneish Zen"), 1, 0);
-    stall(&supply(&half, "left", "", "Charging").join("capacity"));
+    let capacity = supply(&half, "left", "", "Charging").join("capacity");
+    stall(&capacity);
 
     let waybar = Snapshot::Waybar {
         show_disconnected: false,
@@ -345,6 +346,9 @@ async fn without_a_daemon_stalled_usb_does_not_hold_up_status_or_waybar() {
     let waybar = json_value(&waybar.expect("waybar is waiting for USB").unwrap());
     assert_eq!(waybar["class"], json!(["connected", "ble"]));
     assert_eq!(waybar["percentage"], 41);
+
+    // Opening the pipe once lets both scans finish instead of blocking until exit.
+    answer(&capacity, "92\n").await;
 }
 
 #[tokio::test]
