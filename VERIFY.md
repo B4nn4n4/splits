@@ -37,8 +37,9 @@ the others.
 
 The last step of `scripts/verify.sh` runs `tests/e2e.rs` in a `bwrap` sandbox
 that hides `/sys/class` and `/dev`. It starts the packaged `splitsd` and uses
-`splits` against it: status and Waybar output, `watch`, charger commands, a
-keyboard that stops answering, and an idle daemon that must not keep reading
+`splits` against it. It checks status and Waybar output, `watch` when the daemon
+exits, normal and critical battery alerts on a fake desktop, charger commands,
+a keyboard that stops answering, and an idle daemon that must not keep reading
 the keyboard.
 
 The sandbox matters. `splitsd` and a `splits` command without a daemon scan the
