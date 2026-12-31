@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use tokio::sync::Mutex;
 use tokio::time::{Instant, error::Elapsed, timeout};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -19,6 +20,7 @@ const GATT_DESC_IFACE: &str = "org.bluez.GattDescriptor1";
 const GATT_SVC_IFACE: &str = "org.bluez.GattService1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 pub const BATTERY_IFACE: &str = "org.bluez.Battery1";
+const LIMIT_SAVE_PENDING: &str = "80% charging policy save already pending";
 
 pub type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
@@ -198,6 +200,7 @@ impl std::fmt::Display for CommandError {
 pub struct BluezBackend {
     bus: Connection,
     name_filter: String,
+    limit_save: Mutex<()>,
     call_timeout: Duration,
     poll_timeout: Duration,
 }
@@ -207,6 +210,7 @@ impl BluezBackend {
         Self {
             bus,
             name_filter,
+            limit_save: Mutex::new(()),
             call_timeout: Duration::from_secs(5),
             poll_timeout: Duration::from_secs(12),
         }
@@ -470,9 +474,7 @@ impl BluezBackend {
             };
             match ctrl.limit80_pending {
                 None => return Err("Firmware does not support the 80% charging policy".into()),
-                Some(true) if !wait_for_save => {
-                    return Err("80% charging policy save already pending".into());
-                }
+                Some(true) if !wait_for_save => return Err(LIMIT_SAVE_PENDING.into()),
                 Some(true) => {
                     pending = true;
                     problem = "80% charging policy save still pending";
@@ -493,6 +495,8 @@ impl BluezBackend {
         shown: Option<&KeyboardState>,
     ) -> Result<HatsuChargerState, CommandError> {
         let payload = encode_hatsu_limit_command(policy)?;
+        // Keep the guard through confirmation. A queued policy could undo the first save.
+        let _save = self.limit_save.try_lock().map_err(|_| LIMIT_SAVE_PENDING)?;
         let path = self.control_path(shown).await?;
         self.limit_status(&path, false).await?;
         self.write_gatt_value(&path, &payload).await?;

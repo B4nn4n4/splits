@@ -516,6 +516,35 @@ async fn charge_commands_publish_readback_and_return_it() {
 }
 
 #[tokio::test]
+async fn concurrent_limit_changes_send_only_one_write() {
+    // Race the second command against both the preflight and the confirmation read.
+    for read in [1, 2] {
+        let f = Fixture::new().await;
+        let control = f.hatsu().await;
+        let api = f.start().await;
+        wait_for_hatsu(&api).await;
+        let before = control.reads();
+        control.set_read_delay(Duration::from_millis(150));
+        control.queue_reads([control_value(5, 1, 0x04), control_value(5, 2, 0x03)]);
+
+        let on = api.call("SetChargeLimit", &("on",));
+        let off = async {
+            eventually("policy read", LIMIT, async || {
+                control.reads() >= before + read
+            })
+            .await;
+            api.call::<_, _, String>("SetChargeLimit", &("off",)).await
+        };
+        let (on, off) = tokio::join!(on, off);
+        let state = decode(on.unwrap());
+        assert_eq!(control.writes(), [b"limit:\x01"], "during read {read}");
+        assert_eq!(state.charger.limit80_effective, Some(true));
+        let err = off.unwrap_err();
+        assert!(err.to_string().contains("pending"), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn failed_limit_save_reports_the_error_and_updates_state() {
     let f = Fixture::new().await;
     let control = f.hatsu().await;
